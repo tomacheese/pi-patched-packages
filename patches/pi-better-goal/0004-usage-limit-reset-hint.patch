@@ -1,16 +1,16 @@
 diff --git a/src/index.ts b/src/index.ts
-index 8cc8b08..a592b99 100644
+index 059c11ee..e43aef09 100644
 --- a/src/index.ts
 +++ b/src/index.ts
-@@ -32,6 +32,7 @@ import { continuationEvidence, type ContinuationEvidence } from "./continuation.
- import { permissionBlockerKey } from "./shared-permission-blocker.js";
- import { currentPermissionHold as readPermissionHold, logicalPermissionBlockerKey, MAX_PERMISSION_BLOCKERS, MAX_PERMISSION_RECORDS, permissionHoldRecord, permissionInstruction, permissionRecord, permissionResolvedRecord, reportedPermissionBlockers, reportedPermissionGap, reportedPermissionResolutions, type PermissionHold } from "./permission-hold.js";
+@@ -32,6 +32,7 @@ import {
+ import { continuationEvidence, type ContinuationEvidence } from "./continuation.js";
+ import { currentPermissionHold, logicalPermissionBlockerKey, MAX_PERMISSION_BLOCKERS, MAX_PERMISSION_RECORDS, permissionGapRecord, permissionHoldRecord, reportedPermissionBlockers, reportedPermissionGap, type PermissionHold } from "./permission-hold.js";
  import { publishGoalGuidance } from "./prompt.js";
 +import { providerLimitResetMs } from "./provider-limit.js";
  import { observeGoalStall } from "./stall.js";
  import {
    flattenObjectiveForRail,
-@@ -160,6 +161,9 @@ export function idleContinuationDelay(noProgressRetries: number, baseMs = IDLE_C
+@@ -165,6 +166,9 @@ export function idleContinuationDelay(noProgressRetries: number, baseMs = IDLE_C
    return Math.min(MAX_TIMER_DELAY_MS, baseMs * (1 + Math.max(0, noProgressRetries)));
  }
  
@@ -20,7 +20,7 @@ index 8cc8b08..a592b99 100644
  /** Longest wait between continuations while the provider keeps reporting a limit. */
  const PROVIDER_LIMIT_MAX_DELAY_MS = 30 * 60_000;
  
-@@ -235,6 +239,18 @@ function endedWithProviderLimit(messages: readonly unknown[]): boolean {
+@@ -240,6 +244,18 @@ function endedWithProviderLimit(messages: readonly unknown[]): boolean {
    return false;
  }
  
@@ -39,16 +39,16 @@ index 8cc8b08..a592b99 100644
  function activeItemsByKey(snapshot: ActivitySnapshot): Map<string, BackgroundWorkItem> {
    const items = new Map<string, BackgroundWorkItem>();
    for (const provider of snapshot.providers) {
-@@ -391,6 +407,8 @@ export default function (pi: ExtensionAPI): void {
+@@ -431,6 +447,8 @@ export default function (pi: ExtensionAPI): void {
    let lastAgentEvidence: ContinuationEvidence | null = null;
    // Consecutive runs that ended on a provider limit (in memory only); any other run resets it.
    let providerLimitStreak = 0;
 +  /** Epoch ms before which a limited provider is known not to answer (from a reset hint); 0 when unknown. */
 +  let providerLimitResetAt = 0;
-   let preferences: GoalPreferences = { autoContinue: true, conversationalResume: true, pauseOnEscape: true, pauseOnAgentReportedPermission: true };
-   // Keep the audit trail. The opt-out only changes which reports can force a Goal hold.
-   const currentPermissionHold = (ctx: ExtensionContext, goalId: string): PermissionHold => {
-@@ -463,6 +481,7 @@ export default function (pi: ExtensionAPI): void {
+   let preferences: GoalPreferences = { autoContinue: true, conversationalResume: true, pauseOnEscape: true, autoStartFromOutcome: false };
+   /** Background items active when each pending blocking question started, keyed by tool call id. */
+   const pendingQuestions = new Map<string, Map<string, BackgroundWorkItem>>();
+@@ -491,6 +509,7 @@ export default function (pi: ExtensionAPI): void {
      executionGeneration += 1;
      lastAgentEvidence = null;
      providerLimitStreak = 0;
@@ -56,7 +56,7 @@ index 8cc8b08..a592b99 100644
      const previous = getGoal(ctx);
      const wasVisible = previous !== null && isGoalClockVisible(previous);
      pi.appendEntry(EXTENSION_NAME, goalSetEntry(goal, source));
-@@ -490,6 +509,7 @@ export default function (pi: ExtensionAPI): void {
+@@ -519,6 +538,7 @@ export default function (pi: ExtensionAPI): void {
      executionGeneration += 1;
      lastAgentEvidence = null;
      providerLimitStreak = 0;
@@ -64,7 +64,7 @@ index 8cc8b08..a592b99 100644
      const current = getGoal(ctx);
      const wasVisible = current !== null && isGoalClockVisible(current);
      // Clearing pauses a Harness-bound outcome; it never deletes or completes it.
-@@ -681,8 +701,11 @@ export default function (pi: ExtensionAPI): void {
+@@ -691,8 +711,11 @@ export default function (pi: ExtensionAPI): void {
        idleContinuationTimer = undefined;
        idleContinuationSignature = "";
        void sendIdleContinuationAfterAudit(goal.goalId, ctx, kind, snapshot);
@@ -78,15 +78,15 @@ index 8cc8b08..a592b99 100644
        : idleContinuationDelay(kind === "continuation" ? currentContinuationState(ctx, goal.goalId)?.noProgressRetries ?? 0 : 0)));
      idleContinuationTimer.unref?.();
    };
-@@ -1316,6 +1339,7 @@ export default function (pi: ExtensionAPI): void {
+@@ -1561,6 +1584,7 @@ export default function (pi: ExtensionAPI): void {
      backgroundDrainTracker = null;
      lastAgentEvidence = null;
      providerLimitStreak = 0;
 +    providerLimitResetAt = 0;
      collecting = false;
      collectionPending = false;
-     currentCtx = ctx;
-@@ -1528,6 +1552,11 @@ export default function (pi: ExtensionAPI): void {
+     providerCache.clear();
+@@ -1805,6 +1829,11 @@ export default function (pi: ExtensionAPI): void {
      // records no evidence, so the no-progress counter is neither advanced nor reset.
      const limited = currentRun && endedWithProviderLimit(event.messages);
      if (currentRun) providerLimitStreak = limited ? providerLimitStreak + 1 : 0;
@@ -100,7 +100,7 @@ index 8cc8b08..a592b99 100644
      // Unknown interrupt sources retain the safety fallback on every host.
 diff --git a/src/provider-limit.ts b/src/provider-limit.ts
 new file mode 100644
-index 0000000..ecde6b1
+index 00000000..ecde6b17
 --- /dev/null
 +++ b/src/provider-limit.ts
 @@ -0,0 +1,13 @@

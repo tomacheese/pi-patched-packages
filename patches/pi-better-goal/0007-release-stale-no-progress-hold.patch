@@ -1,8 +1,8 @@
 diff --git a/src/index.ts b/src/index.ts
-index 74da881..d349690 100644
+index c73079a3..ef760756 100644
 --- a/src/index.ts
 +++ b/src/index.ts
-@@ -161,6 +161,9 @@ export function idleContinuationDelay(noProgressRetries: number, baseMs = IDLE_C
+@@ -166,6 +166,9 @@ export function idleContinuationDelay(noProgressRetries: number, baseMs = IDLE_C
    return Math.min(MAX_TIMER_DELAY_MS, baseMs * (1 + Math.max(0, noProgressRetries)));
  }
  
@@ -12,17 +12,17 @@ index 74da881..d349690 100644
  /** Longest wait between continuations while the goal does nothing but wait. */
  const IDLE_ONLY_MAX_DELAY_MS = 30 * 60_000;
  
-@@ -425,6 +428,9 @@ export default function (pi: ExtensionAPI): void {
+@@ -465,6 +468,9 @@ export default function (pi: ExtensionAPI): void {
    let providerLimitResetAt = 0;
    /** The last run ended because the login was rejected; consumed when the run settles. */
    let authFailurePending = false;
 +  let holdReleaseTimer: ReturnType<typeof setTimeout> | undefined;
 +  /** Goals whose no-progress hold was already released once on a timer. */
 +  const holdReleasedGoals = new Set<string>();
-   let preferences: GoalPreferences = { autoContinue: true, conversationalResume: true, pauseOnEscape: true, pauseOnAgentReportedPermission: true };
-   // Keep the audit trail. The opt-out only changes which reports can force a Goal hold.
-   const currentPermissionHold = (ctx: ExtensionContext, goalId: string): PermissionHold => {
-@@ -689,6 +695,10 @@ export default function (pi: ExtensionAPI): void {
+   let preferences: GoalPreferences = { autoContinue: true, conversationalResume: true, pauseOnEscape: true, autoStartFromOutcome: false };
+   /** Background items active when each pending blocking question started, keyed by tool call id. */
+   const pendingQuestions = new Map<string, Map<string, BackgroundWorkItem>>();
+@@ -700,6 +706,10 @@ export default function (pi: ExtensionAPI): void {
        idleContinuationTimer = undefined;
      }
      idleContinuationSignature = "";
@@ -33,14 +33,14 @@ index 74da881..d349690 100644
    }
  
    const scheduleIdleContinuation = (
-@@ -728,6 +738,33 @@ export default function (pi: ExtensionAPI): void {
+@@ -738,6 +748,32 @@ export default function (pi: ExtensionAPI): void {
      idleContinuationTimer.unref?.();
    };
  
 +  /**
 +   * After a no-progress hold lasts HOLD_RELEASE_DELAY_MS, give the goal one more attempt (once per goal):
-+   * the next identical outcome holds it again immediately. Holds with a reason (a rejected login, a
-+   * permission blocker) are never released here.
++   * the next identical outcome holds it again immediately. Holds with a reason (a rejected login) are
++   * never released here.
 +   */
 +  const scheduleHoldRelease = (goal: GoalSnapshot, ctx: ExtensionContext): void => {
 +    if (WAKE_DISABLED || !preferences.autoContinue || holdReleasedGoals.has(goal.goalId)) return;
@@ -50,7 +50,6 @@ index 74da881..d349690 100644
 +      const current = getGoal(ctx);
 +      const state = current ? currentContinuationState(ctx, current.goalId) : null;
 +      if (!current || current.goalId !== goal.goalId || !isPokeable(current) || !state?.blocked || state.holdReason !== undefined) return;
-+      if (currentPermissionHold(ctx, current.goalId).blockers.length > 0) return;
 +      holdReleasedGoals.add(current.goalId);
 +      appendContinuationState({
 +        ...state,
@@ -67,7 +66,7 @@ index 74da881..d349690 100644
    const sendIdleContinuationAfterAudit = async (
      goalId: string,
      ctx: ExtensionContext,
-@@ -1726,7 +1763,12 @@ export default function (pi: ExtensionAPI): void {
+@@ -1969,7 +2005,12 @@ export default function (pi: ExtensionAPI): void {
        return;
      }
      const previous = currentContinuationState(ctx, goal.goalId) ?? createContinuationState(goal.goalId);
@@ -81,10 +80,10 @@ index 74da881..d349690 100644
      const repeated = previous.lastEvidenceSignature === evidence.signature;
      const noProgressRetries = repeated ? previous.noProgressRetries + 1 : 0;
      // Waiting is not stuck: an idle-only streak backs off (see idleOnlyDelay) but never holds the goal.
-@@ -1744,6 +1786,7 @@ export default function (pi: ExtensionAPI): void {
-       updatedAt: Math.floor(now / 1000),
+@@ -1988,6 +2029,7 @@ export default function (pi: ExtensionAPI): void {
      });
      if (blocked) {
+       syncPollingState();
 +      scheduleHoldRelease(goal, ctx);
        refreshGoalWidget?.();
        if (ctx.hasUI) {

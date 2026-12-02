@@ -1,8 +1,8 @@
 diff --git a/src/index.ts b/src/index.ts
-index d349690..8fb2a5b 100644
+index ef760756..4b1b5a4b 100644
 --- a/src/index.ts
 +++ b/src/index.ts
-@@ -161,6 +161,9 @@ export function idleContinuationDelay(noProgressRetries: number, baseMs = IDLE_C
+@@ -166,6 +166,9 @@ export function idleContinuationDelay(noProgressRetries: number, baseMs = IDLE_C
    return Math.min(MAX_TIMER_DELAY_MS, baseMs * (1 + Math.max(0, noProgressRetries)));
  }
  
@@ -12,18 +12,18 @@ index d349690..8fb2a5b 100644
  /** How long a no-progress hold lasts before the goal gets one more chance without a human. */
  const HOLD_RELEASE_DELAY_MS = 30 * 60_000;
  
-@@ -1219,8 +1222,8 @@ export default function (pi: ExtensionAPI): void {
+@@ -1432,8 +1435,8 @@ export default function (pi: ExtensionAPI): void {
    pi.registerTool({
      name: "update_goal",
      label: "Update Goal",
--    description: "Mark the current pi-better-goal objective complete after a completion audit.",
+-    description: "Mark the Goal complete after verifying the requested outcome. For each recorded doneWhen criterion, supply its exact text and observed result in evidence. If the Goal has no criteria, use its objective. A scheduler finish alone only confirms that workflow actions have settled.",
 -    promptSnippet: "Mark the current Codex-style goal complete after verification.",
-+    description: "Mark the current pi-better-goal objective complete after a completion audit. A standing goal (indefinite, periodic or ongoing monitoring) is never complete through this tool; only the user completes it.",
++    description: "Mark the Goal complete after verifying the requested outcome. For each recorded doneWhen criterion, supply its exact text and observed result in evidence. If the Goal has no criteria, use its objective. A scheduler finish alone only confirms that workflow actions have settled. A standing goal (indefinite, periodic or ongoing monitoring) is never complete through this tool; only the user completes it.",
 +    promptSnippet: "Mark the current Codex-style goal complete after verification; never for a standing (indefinite or periodic) goal.",
      parameters: Type.Object({
-       status: Type.String({ description: "Only 'complete' is accepted." }),
-     }),
-@@ -1245,6 +1248,13 @@ export default function (pi: ExtensionAPI): void {
+       evidence: Type.Optional(Type.Array(Type.Object({
+         criterion: Type.String(),
+@@ -1464,6 +1467,13 @@ export default function (pi: ExtensionAPI): void {
            details: { ok: true, goal: current },
          };
        }
@@ -34,6 +34,6 @@ index d349690..8fb2a5b 100644
 +          details: { ok: false, goal: current },
 +        };
 +      }
-       const gated = boundWorkflow(current, ctx);
+       const releaseOwner = boundWorkflow(current, ctx);
+       const gated = current.status === "active" ? releaseOwner : null;
        const verdict = gated ? await completionGate(ctx.sessionManager.getBranch(), gated) : null;
-       if (verdict && !verdict.allow) {
