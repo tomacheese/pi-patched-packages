@@ -1,5 +1,5 @@
 diff --git a/finalization.ts b/finalization.ts
-index fd7fb34..c2a3ac1 100644
+index 3a8d5f3..c89122e 100644
 --- a/finalization.ts
 +++ b/finalization.ts
 @@ -5,6 +5,7 @@
@@ -10,7 +10,7 @@ index fd7fb34..c2a3ac1 100644
  import { buildCompletionDelivery } from "./completion.ts";
  import { collectRunFailures, failurePath } from "./failures.ts";
  import { observeFailures } from "./shared-failure-observations.ts";
-@@ -18,6 +19,7 @@ import {
+@@ -19,6 +20,7 @@ import {
      canExitFinalize,
      effectiveStatus,
      isFinalResultStatus,
@@ -18,9 +18,9 @@ index fd7fb34..c2a3ac1 100644
      readMeta,
      updateParkRecord,
      writeMeta,
-@@ -26,6 +28,25 @@ import {
- import { fmtElapsed, fmtSpend } from "./widget.ts";
+@@ -28,6 +30,25 @@ import { fmtElapsed, fmtSpend } from "./widget.ts";
  import { evaluateParkDisposition, type ParkDisposition } from "./worker-waits.ts";
+ import { reconcileRun, type ProcessProbe, type ReconcileResult } from "./health.ts";
  
 +/**
 + * First `Subagent child preflight failed: ...` line from the head of the child
@@ -42,9 +42,9 @@ index fd7fb34..c2a3ac1 100644
 +}
 +
  export interface FinalizeHooks {
-     renderWidget?: () => void;
-     notify?: (message: string, level: "info" | "warning") => void;
-@@ -73,9 +94,10 @@ export function finalizeRun(
+     /** Recovery proved the original writer gone; the exit observer was lost. */
+     recoveredWriterExit?: boolean;
+@@ -91,9 +112,10 @@ export function finalizeRun(
          })));
      }
      if (!completed) {
