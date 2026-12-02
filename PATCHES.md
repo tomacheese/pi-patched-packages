@@ -38,18 +38,16 @@ Upstream packages with the local patches applied (see `patches/` on `master`).
 
 ## pi-better-subagents
 
-- upstream: 0.27.2
+- upstream: 0.41.0
 - patch: 0001-permission-hold-reported-failures.patch sha256:5d8c10e1cc217a715d2ba334bcb9a66593b170e4bf7a4de66a4cba0e4829ecd6
-- patch: 0002-drop-pi-binary-path-check-for-sandbox.patch sha256:0b67a0f957a1f776b9c5e3686a0f4efd9f70b223834dc5843e09413513d1228f
 - patch: 0003-readable-bash-failure-summary.patch sha256:85183521283c57b0ce03a7a80cb484b9b265fcb5401152cc71904ea79df09b8f
 - patch: 0004-count-fix-loop-failures-per-edit-epoch.patch sha256:1c2ee7e2302255f8ad29970583c17cce6bc9c43c57102d1569647f33b97c9e69
-- patch: 0005-preflight-failure-cause-in-exit-summary.patch sha256:004b38c34cc516a8076d71d937c615928e014fc6a17990daa7a1e2a7af0a02e6
+- patch: 0005-preflight-failure-cause-in-exit-summary.patch sha256:d62953c0a718a21cfa5fbc6fc27e72a022534152ec19d833cd816802b4ac2bbc
 - patch: 0006-mask-bash-summary-secrets.patch sha256:a810c05ba3140fbbd9e0bf8030d59c548e21539fce8f58bbc62152d845f7a12b
-- file: finalization.ts sha256:c7ff2a7f72ee94dd8359758e435826749a1ed9b3da3fd31328a8a282a46cdd66
+- file: finalization.ts sha256:2675b78cda7f7b1a9f714fca7420433194b2d461552f5089a1a974aab3034097
 - file: incident-model.ts sha256:76a6605e41b4c59f0121e06588570a1f0a3e302a932f9fcd450861b4df71a44a
-- file: shared-failure-observations.ts sha256:695d4b6166edb6f68722556c860a10ad35980465d06f3bfd25cf0197d7d7b02c
-- file: task-policy.ts sha256:81ddadec0967289a8408da3d250ab4743bbb0de07304a41acaecee67241ed822
-- file: tools.ts sha256:2d98df1baec9f36a9ec3146638c7a631a1816395e83bc40b87f9af133083315d
+- file: shared-failure-observations.ts sha256:7cdac22f339658f3e4fc4b3d0be4f8c5453f11ff7b74c91e0d3991c030384459
+- file: tools.ts sha256:d93a55a95ccdd9b7354a4b1047933bd1b58ccd1a647c9a933dcd8eefd318d909
 
 ## pi-loop-monitor
 

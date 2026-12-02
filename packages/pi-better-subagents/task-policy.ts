@@ -69,6 +69,8 @@ export type TaskPermissions = Readonly<SandboxPermissions> & CommandSettings;
 export type TaskPolicy = Readonly<{
     version: 1;
     root: string;
+    /** Actual linked checkout metadata recorded by the launcher. */
+    worktreeGitDir?: string;
     home: string;
     agentDir: string;
     profilePath: string;
@@ -154,6 +156,7 @@ export function parseTaskPolicy(value: unknown): TaskPolicy {    if (!value || t
     })) throw new Error("Invalid task sandbox extension tools.");
     return Object.freeze({
         version: 1, root: absolute("root"), home: absolute("home"), agentDir: absolute("agentDir"), profilePath: absolute("profilePath"), scratch: absolute("scratch"),
+        ...(v.worktreeGitDir !== undefined ? { worktreeGitDir: absolute("worktreeGitDir") } : {}),
         permissions: Object.freeze({
             projectFiles: p.projectFiles, outsideProject: p.outsideProject, storedCredentials: p.storedCredentials,
             commands: p.commands, network: p.network,
@@ -172,8 +175,12 @@ export function parseTaskPolicy(value: unknown): TaskPolicy {    if (!value || t
 }
 
 export function prepareTaskRuntime(options: {
-    root: string; controlDir: string; tools: readonly string[]; piBin: string;
+    root: string; controlDir: string; tools: readonly string[]; piBin?: string;
     permissions?: SandboxPermissions & Partial<CommandSettings>; extensionPaths?: readonly string[]; runtimeRoots?: readonly string[];
+    capturedDenyWrite?: readonly string[];
+    worktreeGitDir?: string;
+    /** Trusted launcher-selected bridge from the pinned worker release. */
+    operationBridgePath?: string;
     applyPatch?: boolean; extensionTools?: readonly TaskExtensionTool[];
 }): { file: string; fileArgs: string[]; policy: TaskPolicy; policyPath: string } {
     if (typeof PiCodingAgent.getAgentDir !== "function" || typeof PiCodingAgent.getPackageDir !== "function") {
@@ -193,14 +200,19 @@ export function prepareTaskRuntime(options: {
     const controlDir = canonicalizePath(options.controlDir);
     mkdirSync(controlDir, { recursive: true });
     const sdkEntry = canonicalizePath(join(PiCodingAgent.getPackageDir(), "dist", "index.js"));
-    // The sandboxed child is launched from `sdkEntry` through task-runtime, never from `options.piBin`,
-    // so the PATH entry is not checked: a managed install resolves `pi` to a shell launcher.
+    const cliPaths = ["cli.js", join("bundle", "cli.js")].map((entry) => canonicalizePath(join(PiCodingAgent.getPackageDir(), "dist", entry)));
+    // The guarded runtime invokes this SDK directly. PATH may name a managed
+    // shell launcher, so only validate a CLI when the caller explicitly pins one.
+    if (options.piBin !== undefined && !cliPaths.includes(canonicalizePath(options.piBin))) {
+        throw new Error("Task sandbox requires the active Pi SDK CLI; a different pi executable is on PATH.");
+    }
     const ownEntry = fileURLToPath(import.meta.url);
     const scratch = createTaskScratch();
     const policy = parseTaskPolicy({
         version: 1, root, home, agentDir, profilePath: join(controlDir, "task.sb"), scratch: scratch.path,
-        permissions,
+        permissions, worktreeGitDir: options.worktreeGitDir,
         denyWrite: [...new Set([
+            ...(options.capturedDenyWrite ?? []),
             controlDir, scratch.anchor, agentDir, ...runtimeDirectories, ...(options.runtimeRoots ?? []), join(root, ".pi"),
             // Outside project = Write does not protect git hooks or config anywhere
             // (ADR 0008): guarding the workspace's hooks would break `git init` there.
@@ -210,7 +222,7 @@ export function prepareTaskRuntime(options: {
         tools: options.tools,
         applyPatch: options.applyPatch === true,
         operationBridge: options.tools.some(name => (OPERATION_BRIDGE_TOOL_NAMES as readonly string[]).includes(name)) &&
-            (options.extensionPaths ?? []).some(path => canonicalizePath(path) === canonicalizePath(fileURLToPath(new URL("./child-operations.ts", import.meta.url)))),
+            (options.extensionPaths ?? []).some(path => canonicalizePath(path) === canonicalizePath(options.operationBridgePath ?? fileURLToPath(new URL("./child-operations.ts", import.meta.url)))),
         extensionTools: (options.extensionTools ?? []).map((tool) => ({ ...tool, root: canonicalizePath(tool.root) })),
     });
     compileWritePolicy({ writableRoot: root, home, permissions: policy.permissions, denyWrite: policy.denyWrite, runtimeCompatibility: true });

@@ -5,7 +5,7 @@
  * extensions, and it does not read task prose for model choices.
  */
 import { describeDefaultLaunchCapabilities, formatModelEffort, LEGACY_CAPABILITY_CONTROLS, type LaunchEnricher, type LaunchEnrichment } from "./agent-inspection.ts";
-import { resolveSelection, type EffectiveDefinition } from "./catalog-resolver.ts";
+import { inspectCatalog, resolveSelection, type EffectiveDefinition } from "./catalog-resolver.ts";
 import { defaultUserRoot, loadCatalog, type CatalogSnapshot } from "./catalog-store.ts";
 import { loadConfig, type SubagentConfig } from "./config.ts";
 import {
@@ -25,6 +25,7 @@ import { configureTierPolicy, DEFAULT_TIER_POLICY, type TierPolicy, type TierSpe
 import { canonicalAgentId, canonicalRoleId, shortRoleName, type Diagnostic, type ThinkingLevel } from "./catalog-schema.ts";
 import { withAgentSessionSettings, type AgentSessionOverrides } from "./agent-session-settings.ts";
 import { currentSandboxPermissions } from "./permission-policy.ts";
+import { openSharedCatalog } from "./shared-catalog.ts";
 
 export interface CatalogHost {
     cwd: string;
@@ -85,6 +86,8 @@ export interface CatalogRunRecord {
         model: { value: string | null; source: string; explicit: boolean };
         effort: { value: string | null; source: string; explicit: boolean };
         tier: { value: string | null; source: string; explicit: boolean };
+        /** Absent exposure is discovery; [] is none; paths are exactly those skills. */
+        skills: { value: string[] | null; source: string; explicit: boolean };
     };
     modelSelection: ModelSelection;
     effortSelection: EffortSelection;
@@ -162,9 +165,28 @@ export function loadLaunchSnapshot(host: CatalogHost): CatalogSnapshot {
     }), host.getSessionSettings?.() ?? host.sessionSettings);
 }
 
+/** Admit once per launch/batch; callers retain this frozen value for every job. */
+export async function loadSharedLaunchSnapshot(host: CatalogHost): Promise<CatalogSnapshot> {
+    const remote = await openSharedCatalog(host.cwd, host.userRoot, "catalog-launch", host.projectTrusted);
+    try { return await remote.get(host.getSessionSettings?.() ?? host.sessionSettings); }
+    finally { remote.close(); }
+}
+
+export async function readConsoleCatalog(host: CatalogHost) {
+    const remote = await openSharedCatalog(host.cwd,host.userRoot,"console",host.projectTrusted,undefined,undefined,true);
+    try {
+        const snapshot = await remote.get(host.getSessionSettings?.() ?? host.sessionSettings);
+        return [...snapshot.roles.values(), ...snapshot.agents.values()].map(entry => ({
+            ...inspectCatalog(snapshot, entry.id), name:entry.id, source:entry.kind === "role" ? "Roles" : "Named Agents",
+            sessionSettings:snapshot.sessionSettings?.[entry.id], savedSettings:snapshot.savedSettings?.[entry.id],
+            preferenceSources:snapshot.preferenceSources?.[entry.id],
+        }));
+    } finally { remote.close(); }
+}
+
 export function createLaunchEnricher(pi?: unknown): LaunchEnricher {
     let cache: { key: string; rows: Map<string, CatalogResolutionAttachment> } | undefined;
-    return ({ inspection, snapshotDigest }) => {
+    return ({ inspection, snapshotDigest, snapshot: admittedSnapshot }) => {
         const host = notedHost.current;
         if (!host?.cwd || !host.registry || typeof host.registry.getAvailable !== "function") return undefined;
         const config = loadConfig();
@@ -183,7 +205,7 @@ export function createLaunchEnricher(pi?: unknown): LaunchEnricher {
             availability: availability.key,
         });
         if (!cache || cache.key !== key) {
-            const snapshot = loadLaunchSnapshot({ ...host, userRoot: host.userRoot ?? defaultUserRoot() });
+            const snapshot = admittedSnapshot ?? loadLaunchSnapshot({ ...host, userRoot: host.userRoot ?? defaultUserRoot() });
             if (snapshot.digest !== snapshotDigest) return undefined;
             const registry = availability.models === undefined
                 ? host.registry
@@ -379,6 +401,7 @@ export async function prepareCatalogJob(snapshot: CatalogSnapshot, job: CatalogJ
             model: field(resolved.effective.model),
             effort: field(resolved.effective.effort),
             tier: field(resolved.effective.tier),
+            skills: skillField(resolved.effective.skills),
         },
         modelSelection: decision.modelSelection,
         effortSelection: decision.effortSelection,
@@ -652,6 +675,11 @@ function text(value: unknown): string | undefined {
 
 function field(value: { value: string | null; source: string; explicit: boolean }): { value: string | null; source: string; explicit: boolean } {
     return { value: value.value, source: value.source, explicit: value.explicit };
+}
+
+/** The catalog's skill exposure, frozen on the run record like model and effort. */
+function skillField(value: EffectiveDefinition["skills"]): CatalogRunRecord["effective"]["skills"] {
+    return { value: value.value ? [...value.value] : null, source: value.source, explicit: value.explicit };
 }
 
 function origin(value: EffectiveDefinition["source"]): CatalogRunRecord["source"] {

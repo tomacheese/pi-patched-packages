@@ -11,6 +11,7 @@ import { join, relative, sep } from "node:path";
 import {    ABANDONED_LAUNCH_GRACE_MS,
     abandonedLaunchRecord,
     baseDir,
+    launchAttemptInProgress,
     listMetas,
     observeArchivePublication,
     ownedByThisParent,
@@ -40,6 +41,11 @@ import {
 } from "./continuation.ts";
 import { processExists } from "./spawn.ts";
 import { archiveCompletedAttempt, archivePublicationPending, listArchivedAttempts } from "./session-store.ts";
+import { assignmentRetainsEvidence } from "./assignment-outcomes.ts";
+
+function outcomeProtected(meta: RunMeta): boolean {
+    try { return assignmentRetainsEvidence(meta); } catch { return true; }
+}
 
 export const DEFAULT_CLEANUP_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -231,6 +237,8 @@ function safeStatMtime(path: string): number | undefined {
 /** A metadata-less run directory, with its provenance record (#325). */
 function removeRun(id: string, errors: string[]): boolean {
     try {
+        // A concurrent launch publishes its claim before metadata and drops it after publication.
+        if (launchAttemptInProgress(id) || readMeta(id)) return false;
         removeRunDirectory(id);
         return true;
     } catch (err) {
@@ -327,6 +335,11 @@ function planCleanupOccupancy(
 ): CleanupOccupancy {
     const runIds = new Set<string>(protect?.runIds ?? []);
     const paths = [...(protect?.paths ?? [])];
+    for (const meta of metas) {
+        if (outcomeProtected(meta)) {
+            runIds.add(meta.id);
+        }
+    }
 
     // A protected path may be the shared workspace or something inside it. The
     // run whose removal would delete it is protected instead, because
@@ -341,7 +354,7 @@ function planCleanupOccupancy(
     // owned workspace must survive until the wait is consumed or cancelled,
     // otherwise the automatic continuation would reopen nothing. The park
     // disposition is the evidence, so an unprotected park cannot be swept.
-    for (const parked of listPendingParkedRuns(metas)) {
+    for (const parked of listPendingParkedRuns(metas, "cleanup")) {
         runIds.add(parked.id);
         paths.push(...ownedResources(parked));
     }
@@ -569,6 +582,7 @@ function ageSweepEligible(
     scope: CleanupScope,
 ): boolean {
     if (!TERMINAL_CLEANUP_STATUSES.has(meta.status)) return false;
+    if (outcomeProtected(meta)) return false;
     if (retained.has(meta.sessionId)) return false;
     // The run directory still holds the only copy of this conversation's recipe.
     if (scope.archivePending.has(meta.id)) return false;
@@ -604,7 +618,7 @@ function removeAgedRunArtifacts(
         if (!conversationQuiescentUnderLock(meta.sessionId, runIds)) return false;
         const fresh = readMeta(meta.id) ?? meta;
         if (!ageSweepEligible(fresh, cutoff, retained, scope)) return false;
-        if (removeMetaArtifacts(fresh, { keepWorkspace: scope.persistent.has(fresh.sessionId) })) return true;
+        if (removeMetaArtifacts(fresh, { keepWorkspace: scope.persistent.has(fresh.sessionId), errors })) return true;
         errors.push(`${runDir(meta.id)}: could not remove run artifacts`);
         return false;
     }, () => false);
@@ -856,6 +870,7 @@ export function collectSizeCapEntries(): SizeCapEntry[] {
         return [];
     }
     const entries: SizeCapEntry[] = [];
+    const workspaces = new Map<string, { root: string; started: number; entry: SizeCapEntry }>();
     for (const id of ids) {
         const dir = runDir(id);
         const meta = readMeta(id);
@@ -866,7 +881,14 @@ export function collectSizeCapEntries(): SizeCapEntry[] {
             dirMtimeMs: safeStatMtime(dir) ?? 0,
             bytes: dirBytes(dir),
         });
+        const workspace = meta?.recipe?.workspace;
+        if (workspace && meta && meta.startedAt >= (workspaces.get(workspace.owner)?.started ?? 0)) {
+            workspaces.set(workspace.owner, { root: workspace.root, started: meta.startedAt, entry: entries[entries.length - 1]! });
+        }
     }
+    // A restored conversation may have outlived its first attempt. Charge its
+    // one shared checkout to the most recent writer still in the registry.
+    for (const { root, entry } of workspaces.values()) entry.bytes += dirBytes(root);
     return entries;
 }
 
@@ -947,23 +969,21 @@ export function enforceRegistrySizeCapOnce(options: SizeCapOptions = {}): SizeCa
     };
     const bytesById = new Map(entries.map((entry) => [entry.id, entry.bytes]));
     const removed: string[] = [];
-    let retainedBytes = 0;
+    let reclaimedBytes = 0;
     for (const id of plan.remove) {
-        const outcome = removeSizeCappedRun(id, scope, errors);
-        if (outcome === "removed") removed.push(id);
-        else if (outcome === "retained") retainedBytes += bytesById.get(id) ?? 0;
+        if (removeSizeCappedRun(id, scope, errors) !== "removed") continue;
+        removed.push(id);
+        reclaimedBytes += bytesById.get(id) ?? 0;
     }
-    // A candidate the recheck retained is still on disk, so the byte account and
-    // the shortfall it reports stay honest.
-    const keptBytes = plan.keptBytes + retainedBytes;
+    const keptBytes = totalBytes - reclaimedBytes;
 
     try {
-        writeCleanupState({ ...state, lastSizeSweepAt: now });
+        writeCleanupState({ ...state, lastSizeSweepAt: options.now ?? Date.now() });
     } catch (err) {
         errors.push(`${cleanupStatePath()}: ${err instanceof Error ? err.message : String(err)}`);
     }
 
-    return { ...plan, ran: true, removed, keptBytes, overBudget: keptBytes > maxBytes, errors };
+    return { ran: true, remove: plan.remove, removed, reclaimedBytes, keptBytes, overBudget: keptBytes > maxBytes, errors };
 }
 
 /**
@@ -986,8 +1006,9 @@ function removeSizeCappedRun(
         if (!conversationQuiescentUnderLock(meta.sessionId, runIds)) return "retained";
         const fresh = readMeta(id) ?? meta;
         if (!TERMINAL_CLEANUP_STATUSES.has(fresh.status)) return "retained";
+        if (outcomeProtected(fresh)) return "retained";
         if (scope.occupancy.runIds.has(fresh.id)) return "retained";
-        if (removeMetaArtifacts(fresh, { keepWorkspace: scope.persistent.has(fresh.sessionId) })) return "removed";
+        if (removeMetaArtifacts(fresh, { keepWorkspace: scope.persistent.has(fresh.sessionId), errors })) return "removed";
         errors.push(`${runDir(id)}: could not remove run artifacts`);
         return "failed";
     }, () => "retained");

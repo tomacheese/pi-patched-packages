@@ -1,12 +1,15 @@
+import { assignmentFor, assignmentDiagnostic } from "./assignment-projection.mjs";
 import { describeTiming } from "./timing.ts";
 import { fmtElapsed } from "./widget.mjs";
 import { formatListHealthSuffix } from "./health-surface.mjs";
-import { isWithinWorkspace, normalizeWorkspacePath } from "./workspace-scope.ts";
+import { discoveryWorkspace, isWithinWorkspace, normalizeWorkspacePath } from "./workspace-scope.ts";
 
 export const SUBAGENT_LIST_DEFAULT_LIMIT = 10;
 export const SUBAGENT_LIST_MAX_LIMIT = 100;
 /** Effective + durable supervision statuses accepted by subagent_list filters. */
 export const SUBAGENT_LIST_STATUSES = [
+    "waiting",
+    "cancelled",
     "running",
     "completed",
     "failed",
@@ -101,7 +104,10 @@ export function formatSubagentListRow(meta, p) {
     const batch = meta.batchId
         ? `  [batch: ${meta.batchName ? `${bounded(meta.batchName, 40)} ` : ""}${bounded(meta.batchId, 60)}]`
         : "";
-    return `• ${name}${meta.id}  [${status}]  session_id=${meta.sessionId ?? "unavailable"}  ${bounded(meta.model ?? "?", 60)}  ${elapsed}${health}${timing}${batch}${failure}\n    ${promptPreview(meta)}`;
+    const assignment = p.assignment ?? assignmentFor(meta, p.processStatus ?? meta.status);
+    const diagnostic = meta.operations || meta.park || status !== assignment.processStatus || status === "failed"
+        ? `\n    ${assignmentDiagnostic(assignment, { includeEvidence: !p.compact })}` : "";
+    return `• ${name}${meta.id}  [${status}]  session_id=${meta.sessionId ?? "unavailable"}  ${bounded(meta.model ?? "?", 60)}  ${elapsed}${health}${timing}${batch}${failure}\n    ${promptPreview(meta)} · r${assignment.revision}${diagnostic}`;
 }
 
 export function collectSubagentList(p) {
@@ -113,7 +119,7 @@ export function collectSubagentList(p) {
     const statusOf = p.statusOf ?? ((meta) => meta.status);
     const healthById = p.healthById ?? (() => undefined);
     const failureById = p.failureById ?? (() => "");
-    const inScope = p.inScope ?? ((meta) => options.all || isWithinWorkspace(meta.cwd, cwd));
+    const inScope = p.inScope ?? ((meta) => options.all || isWithinWorkspace(discoveryWorkspace(meta), cwd));
     const offset = Math.max(0, Math.floor(Number(p.offset) || 0));
 
     const scoped = (p.metas ?? [])
@@ -127,6 +133,7 @@ export function collectSubagentList(p) {
 
     const displayed = items.slice(offset, offset + options.limit);
     const rows = displayed.map((row) => formatSubagentListRow(row.meta, {
+        assignment: p.assignmentOf?.(row.meta),
         status: row.status,
         now,
         health: healthById(row.meta.id),

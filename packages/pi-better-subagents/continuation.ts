@@ -1,3 +1,4 @@
+import { hasWorkspaceCheckpoint } from "./isolated-workspace.ts";
 /**
  * Subagent continuation.
  *
@@ -210,6 +211,9 @@ export function buildLaunchRecipe(input: Omit<LaunchRecipe, "version">): LaunchR
     const recipe: LaunchRecipe = { version: 1, ...input };
     if (input.excludeTools === "") delete recipe.excludeTools;
     if (input.sandboxDir === "") delete recipe.sandboxDir;
+    // Absent means discovery. Never write an explicit undefined key, so a recipe
+    // that inherited skills reads back exactly like one written before #664.
+    if (input.skills === undefined) delete recipe.skills;
     return recipe;
 }
 
@@ -533,11 +537,12 @@ export function planContinuation(options: {
 
     let workspaceIsDir = false;
     try { workspaceIsDir = statSync(recipe.cwd).isDirectory(); } catch { workspaceIsDir = false; }
-    if (!workspaceIsDir) throw refusal(id, `its workspace ${recipe.cwd} is missing.`);
+    const recoverable = !workspaceIsDir && recipe.workspace && hasWorkspaceCheckpoint(recipe.workspace);
+    if (!workspaceIsDir && !recoverable) throw refusal(id, `its workspace ${recipe.cwd} is missing.`);
     if (recipe.sandboxDir !== undefined) {
         let sandboxIsDir = false;
         try { sandboxIsDir = statSync(recipe.sandboxDir).isDirectory(); } catch { sandboxIsDir = false; }
-        if (!sandboxIsDir) throw refusal(id, `its sandbox workspace ${recipe.sandboxDir} is missing.`);
+        if (!sandboxIsDir && !recoverable) throw refusal(id, `its sandbox workspace ${recipe.sandboxDir} is missing.`);
     }
 
     const lookup: ConversationLookup = findSavedConversation({
@@ -1024,4 +1029,25 @@ export function readConversationLease(sessionId: string): (LeasePayload & { raw:
     } catch {
         return undefined;
     }
+}
+
+
+/** Release exact undispatched server ownership under the ordinary conversation lock. */
+export function releaseUnspawnedConversationLease(input: {
+    sessionId: string; attemptId: string; managerPid: number; managerStart: string;
+    canProveUnspawned(): boolean;
+}): boolean {
+    return withConversationMutation(input.sessionId, () => {
+        const lease = readConversationLease(input.sessionId);
+        if (!lease) return true;
+        if (lease.attemptId !== input.attemptId || lease.pid !== input.managerPid || !lease.start
+            || Buffer.from(lease.start).toString("base64url") !== input.managerStart) return false;
+        if (processExists(lease.pid)) {
+            const start = processStartToken(lease.pid);
+            if (!start || start === lease.start) return false;
+        }
+        if (!input.canProveUnspawned()) return false;
+        releaseLeaseUnlocked(leasePathFor(input.sessionId), lease.raw);
+        return readConversationLease(input.sessionId) === undefined;
+    }, { waitMs: RELEASE_LOCK_WAIT_MS });
 }

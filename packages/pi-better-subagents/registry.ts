@@ -1,3 +1,5 @@
+import { reclaimWorkspace } from "./isolated-workspace.ts";
+import { retainResult } from "./retained-result.ts";
 /**
  * Run registry — durable metadata for each spawned subagent.
  *
@@ -12,11 +14,17 @@
  * run directory does not delete them.
  */
 
+import { taskDeadline } from "./shared-operation-coordinator/src/task-lifetime.ts";
 import type { RunTiming } from "./timing.ts";
-import { execFileSync } from "node:child_process";
+import { assignmentRetainsEvidence } from "./assignment-outcomes.ts";
+import type { SkillExposureSource } from "./skills.ts";
+import { processStartToken } from "./process-identity.mjs";
+export { processStartToken } from "./process-identity.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { readFile, readdir } from "node:fs/promises";
+import { setImmediate as yieldToIO } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { processExists } from "./spawn.ts";
@@ -26,7 +34,7 @@ import {
     durableSessionsDir,
     listArchivedAttempts,
     readArchivedAttempt,
-    recordArchiveStatusTombstone,
+    recordArchiveStatusTombstone, retainedLogPath,
 } from "./session-store.ts";
 import { failureIdentity, observeFailures, readFailureState } from "./shared-failure-observations.ts";
 
@@ -40,6 +48,7 @@ export type RunStatus = "running" | "completed" | "failed" | "killed" | "orphane
 export interface RunCallbackOrigin {
     cwd: string;
     sessionId?: string;
+    branchId?: string | null;
 }
 
 /**
@@ -108,7 +117,15 @@ export interface LaunchRecipe {
     effort?: string;
     /** Effective tool allowlist (already adjusted for confinement). */
     tools: string;
+    /** Inherited trusted tools may be registered but inactive in the child. Older recipes are strict. */
+    optionalTrustedTools?: string[];
     excludeTools?: string;
+    /**
+     * Effective skill exposure: absent means discovery of the user catalog,
+     * `[]` means none, and paths mean exactly those skills. Recipes written
+     * before skill controls existed have no key and keep discovery.
+     */
+    skills?: string[];
     clean: boolean;
     allowNested: boolean;
     approve: boolean;
@@ -116,21 +133,29 @@ export interface LaunchRecipe {
     /** Confinement root when the attempt was sandboxed. */
     sandboxDir?: string;
     gitCloneWorkspace: boolean;
+    workspace?: import("./isolated-workspace.ts").IsolatedWorkspace;
+    workspaceAuthority?: Pick<import("./worker-waits.ts").WorkerRunPolicy, "sandbox" | "mandatoryPermissions">;
     callback: boolean;
     name?: string;
     agent?: string;
     role?: string | readonly string[];
     alias?: string;
     catalog?: CatalogLaunchSnapshot;
+    /** Absent on recipes that predate explicit ordinary worker providers. */
+    toolLoadingVersion?: 1;
     /** Resolved extension arguments; a changed implementation requires explicit replacement. */
     extensionArgs?: string[];
     /** Provider/tool runtime arguments, excluding permission-dependent trusted tools. */
     baseExtensionArgs?: string[];
+    /** Published worker closure retained for this conversation across server upgrades. */
+    runtimeRoot?: string;
     /** Initial trusted implementations survive revocation so re-grants cannot replace them. */
     trustedExtensions?: { name: string; package: string; loadPath: string }[];
 }
 
 export interface RunMeta {
+    outcomeSupport?: { version: 1; available: boolean; reason?: string };
+    assignment?: import("./assignment-outcomes.ts").AssignmentBinding;
     id: string;
     name?: string;
     status: RunStatus;
@@ -191,6 +216,10 @@ export interface RunMeta {
     model?: string;
     /** Reasoning effort passed to the child via Pi's --thinking option. */
     effort?: string;
+    /** Effective skill exposure when it is not discovery; absent means discovery. */
+    skills?: string[];
+    /** Which layer chose that exposure: launch, catalog, config, default, or a replayed recipe. */
+    skillsSource?: SkillExposureSource;
     cwd: string;
     /** First ~200 chars of the task prompt, for listings. */
     promptPreview: string;
@@ -219,6 +248,8 @@ export interface RunMeta {
     resumedFrom?: string;
     /** Effective launch recipe, frozen at launch for continuation. */
     recipe?: LaunchRecipe;
+    /** Mechanical manager, separate from the original spawnPid capacity domain. */
+    management?: { root: string; instance: string; epoch: number };
     /** Foreground session that is allowed to receive unsolicited callbacks. */
     callbackOrigin?: RunCallbackOrigin;
     /** Durable ordinary-completion callback recovery and successful-handoff markers. */
@@ -226,6 +257,10 @@ export interface RunMeta {
     completionCallbackSentAt?: number;
     completionCallbackSuppressedAt?: number;
     completionCallbackSuppressedReason?: string;
+    outcomeDeliveryDeferredReason?: string;
+    assignmentReport?: { version: 1; assignmentId: string; attemptId: string; digest: string; path: string };
+    /** Latest authenticated refusal, cleared when a corrected report is retained. */
+    assignmentReportRejection?: { reason: string; rejectedAt: number };
     orphanedCallbackSuppressedAt?: number;
     orphanedCallbackSuppressedReason?: string;
     lostCallbackSuppressedAt?: number;
@@ -266,7 +301,8 @@ export interface RunMeta {
     operations?: RunOperationsBinding;
     /**
      * Harness-owned timing policy and one-shot markers (soft deadline, grace,
-     * hard ceiling, stuck window). Written at launch so /reload keeps it.
+     * hard ceiling, tool-wait and stuck windows). Written at launch so /reload
+     * keeps it.
      * Additive: runs launched before it have none and are never timed.
      */
     timing?: RunTiming;
@@ -296,6 +332,11 @@ export function runDir(id: string): string {
 }
 export function logPathFor(id: string): string {
     return join(runDir(id), "output.log");
+}
+export function evidenceLogPath(id: string): string {
+    const live = logPathFor(id);
+    if (existsSync(live) || existsSync(runDir(id))) return live;
+    return retainedLogPath(id) ?? live;
 }
 export function promptPathFor(id: string): string {
     return join(runDir(id), "prompt.md");
@@ -352,6 +393,8 @@ export interface ParkRecord {
     continuationNote?: string;
     /** Verified saved-conversation checkpoint. */
     checkpoint?: ParkCheckpointIdentity;
+    /** Last verified coordinator evidence; observation only, never admission authority. */
+    observedCoordinator?: { cancelEpoch: number; dependencies: readonly { operationId: string; terminalRevision: number }[] };
     parkedAt: number;
     updatedAt: number;
     /** Why the wait is held instead of continuing. */
@@ -368,6 +411,8 @@ export interface ParkRecord {
      */
     resumeClaimId?: string;
     resumeClaimToken?: string;
+    /** Exact claim whose writer exit has been reconciled with the coordinator. */
+    resumeExitReconciledClaimId?: string;
     cancelledAt?: number;
     cancelReason?: string;
 }
@@ -396,6 +441,7 @@ export interface RunOperationsBinding {
     /** Worker policy captured at launch; Background intersects it, never the child. */
     policy: {
         version: 1;
+        mandatoryPermissions?: boolean;
         sandbox: unknown;
         tools: readonly string[];
         clean: boolean;
@@ -428,31 +474,36 @@ function parseParkRecord(value: unknown): ParkRecord | undefined {
  * The mirror keeps listings, the Goal provider and cleanup from needing a second
  * read; the file remains the authoritative copy for this attempt.
  */
-export function writeParkRecord(id: string, record: ParkRecord): void {
+export function writeParkRecord(id: string, record: ParkRecord, options: { ifAbsent?: boolean } = {}): void {
     if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error("Invalid run ID.");
     mkdirSync(runDir(id), { recursive: true });
     const path = parkRecordPath(id);
     const temp = join(dirname(path), `.park.${randomBytes(6).toString("hex")}.tmp`);
     writeFileSync(temp, JSON.stringify(record), { mode: 0o600, flag: "wx" });
-    renameSync(temp, path);
+    if (options.ifAbsent) {
+        try { linkSync(temp, path); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") return; throw error; }
+        finally { unlinkSync(temp); }
+    } else renameSync(temp, path);
     const meta = readMeta(id);
     if (meta && (meta.park?.phase !== record.phase
         || meta.park?.heldReason !== record.heldReason
-        || meta.park?.resumedBy !== record.resumedBy)) {
+        || meta.park?.resumedBy !== record.resumedBy
+        || meta.park?.resumeExitReconciledClaimId !== record.resumeExitReconciledClaimId)) {
         meta.park = record;
         writeMeta(meta);
     }
 }
 
 /** Read the attempt's park disposition; absent for an ordinary run. */
-export function readParkRecord(id: string): ParkRecord | undefined {
+export function readParkRecord(id: string, listedMeta?: RunMeta): ParkRecord | undefined {
     try {
         return parseParkRecord(JSON.parse(readFileSync(parkRecordPath(id), "utf-8")));
     } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
         // The volatile run directory may already be reclaimed; the durable
         // completed-attempt record carries the park snapshot taken at finalization.
-        return readMeta(id)?.park;
+        return (listedMeta ?? readMeta(id))?.park;
     }
 }
 
@@ -477,11 +528,56 @@ export function isPendingPark(record: Pick<ParkRecord, "phase">): boolean {
  * Runs whose park disposition can still resume. Used by cleanup protection and
  * by resume reconciliation; a consumed or cancelled park is not included.
  */
-export function listPendingParkedRuns(metas: readonly RunMeta[] = listMetas()): RunMeta[] {
-    return metas.filter((meta) => {
-        const record = meta.park ?? readParkRecord(meta.id);
-        return record !== undefined && isPendingPark(record);
-    });
+export function listPendingParkedRuns(metas: readonly RunMeta[] = listMetas(), purpose?: "cleanup") {
+    return listParkRecordCandidates(metas, isPendingPark, purpose);
+}
+
+/** Read live sidecars before consulting the listed disposition of a reclaimed run. */
+export function listParkRecordCandidates(
+    metas: readonly RunMeta[] = listMetas(),
+    include?: (record: ParkRecord) => boolean,
+    purpose?: "cleanup",
+): Array<RunMeta & { park: ParkRecord }> {
+    const runs = join(baseDir(), "runs");
+    let volatileIds: Set<string> | undefined;
+    try { volatileIds = new Set(readdirSync(runs)); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") volatileIds = new Set(); }
+    const parked: Array<RunMeta & { park: ParkRecord }> = [];
+    for (const meta of metas) {
+        let record = meta.park;
+        if (!volatileIds || volatileIds.has(meta.id)) {
+            if (!record && !existsSync(join(runs, meta.id, "park.json"))) continue;
+            record = readParkRecord(meta.id, meta) ?? (purpose === "cleanup" ? meta.park : undefined);
+        }
+        if (record && (!include || include(record))) parked.push({ ...meta, park: record });
+    }
+    return parked;
+}
+
+/** Read recovery sidecars in batches so a large registry does not block socket replies. */
+export async function* scanParkRecords(
+    metas: readonly RunMeta[] = listMetas(),
+    include?: (record: ParkRecord) => boolean,
+): AsyncGenerator<{ meta: RunMeta; record: ParkRecord }> {
+    const runs = join(baseDir(), "runs");
+    const volatileIds = await readdir(runs).then(ids => new Set(ids),
+        (error: NodeJS.ErrnoException) => error.code === "ENOENT" ? new Set<string>() : undefined);
+    const batchSize = 32;
+    for (let offset = 0; offset < metas.length; offset += batchSize) {
+        const batch = await Promise.all(metas.slice(offset, offset + batchSize).map(async (meta) => {
+            let record = meta.park;
+            if (!volatileIds || volatileIds.has(meta.id)) {
+                try {
+                    record = parseParkRecord(JSON.parse(await readFile(join(runs, meta.id, "park.json"), "utf-8")));
+                } catch (error) {
+                    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
+                }
+            }
+            if (record && (!include || include(record))) return { meta, record };
+        }));
+        for (const entry of batch) if (entry) yield entry;
+        if (offset + batchSize < metas.length) await yieldToIO();
+    }
 }
 
 /**
@@ -515,6 +611,8 @@ export function recordTaskRuntimeProvenance(id: string): void {
  * uses this, so no provenance outlives its run. Throws when the run directory cannot be removed.
  */
 export function removeRunDirectory(id: string): void {
+    const meta = readMeta(id);
+    if (meta && assignmentRetainsEvidence(meta)) throw new Error("Assignment outcome or uncertain writer still retains this run's evidence.");
     rmSync(runDir(id), { recursive: true, force: true });
     removeTaskRuntimeProvenance(id);
 }
@@ -756,33 +854,6 @@ function lockTimeout(id: string): Error {
 let ownStartKnown = false;
 let ownStartCache: string | undefined;
 const foreignStartCache = new Map<number, { token: string | undefined; at: number }>();
-
-/** Best-effort process start identity. Unavailable does not prove the pid is dead. */
-export function processStartToken(pid: number): string | undefined {
-    if (process.platform === "linux") {
-        try {
-            const stat = readFileSync(`/proc/${pid}/stat`, "utf-8");
-            const close = stat.lastIndexOf(") ");
-            if (close >= 0) {
-                const starttime = stat.slice(close + 2).split(" ")[19];
-                if (starttime && /^\d+$/.test(starttime)) return starttime;
-            }
-        } catch (error) {
-            if (errnoOf(error) !== "ENOENT" && errnoOf(error) !== "EACCES") return undefined;
-        }
-    }
-    try {
-        const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
-            encoding: "utf-8",
-            timeout: 1_000,
-            env: { ...process.env, LC_ALL: "C" },
-            stdio: ["ignore", "pipe", "ignore"],
-        }).trim().replace(/\s+/g, " ");
-        return out === "" ? undefined : out;
-    } catch {
-        return undefined;
-    }
-}
 
 function ownStartToken(): string | undefined {
     if (ownStartKnown) return ownStartCache;
@@ -1037,7 +1108,8 @@ function takeToken(lockPath: string, payload: string, deadline: number, id: stri
  * decides who may recover or release it. A live pid — even one paused well
  * past two seconds — is not stolen. Release renames the lock aside and deletes
  * it only when the moved bytes are still ours, so a newer owner's lock stays.
- * The lock is per run and is not a second registry.
+ * The lock is per run. Metadata transitions that depend on the current record
+ * use a patch so that the read and preconditions are repeated after lock loss.
  */
 function withRunMetaLock(id: string, body: (owns: () => boolean) => void): void {
     const directory = runDir(id);
@@ -1137,7 +1209,7 @@ export function setMetaWriteBarrierForTests(barrier: (() => void) | undefined): 
 // cross-process index changes before any cached IDs are reused.
 const indexIdsCache = new Map<string, { ids: Set<string>; signature: string }>();
 const initializedIndexes = new Set<string>();
-const metaChangedListeners = new Set<() => void>();
+const metaChangedListeners = new Set<(meta?: RunMeta) => void>();
 const registryIo = { fullDirectoryReads: 0, indexDirectoryReads: 0, metadataFileReads: 0, indexRevisionChecks: 0 };
 
 export interface RegistryIoMetrics {
@@ -1211,9 +1283,23 @@ export function observeArchivePublication(id: string, error?: unknown): void {
     } catch { /* the journal is best-effort; retaining the run is the safety net */ }
 }
 
-export function writeMeta(meta: RunMeta): void {
+export function writeMeta(meta: RunMeta, options: {
+    ifAbsent?: boolean;
+    /** Build a field update from current metadata under the existing run lock. */
+    patch?: (current: Readonly<RunMeta>) => Partial<RunMeta> | undefined;
+} = {}): RunMeta | undefined {
+    if (options.patch && !readMeta(meta.id)) return;
     mkdirSync(runDir(meta.id), { recursive: true });
+    let written = false;
     withRunMetaLock(meta.id, (owns) => {
+        if (options.ifAbsent && existsSync(metaPathFor(meta.id))) return;
+        if (options.patch) {
+            const current = readMeta(meta.id);
+            if (!current) return;
+            const patch = options.patch(current);
+            if (!patch) return;
+            meta = { ...current, ...patch, id: meta.id };
+        }
         metaWriteBarrier?.();
         if (!owns()) throw new MetadataLockLost();
         writeMetaFile(meta);
@@ -1232,21 +1318,39 @@ export function writeMeta(meta: RunMeta): void {
             }
         }
         owns();
+        written = true;
     });
+    if (options.patch && !written) return undefined;
     for (const listener of metaChangedListeners) {
-        try { listener(); } catch { /* best effort */ }
+        try { listener(meta); } catch { /* best effort */ }
+    }
+    return written ? meta : undefined;
+}
+
+export function onMetaChanged(listener: (meta?: RunMeta) => void): () => void {
+    metaChangedListeners.add(listener);
+    return () => metaChangedListeners.delete(listener);
+}
+
+/** Drop volatile state in the process observing a committed cleanup. */
+export function notifyRunRemoved(id: string, meta = metaCache.get(id)): void {
+    metaCache.delete(id);
+    for (const listener of metaChangedListeners) {
+        try { listener(meta); } catch { /* best effort */ }
     }
 }
 
-export function onMetaChanged(listener: () => void): () => void {
-    metaChangedListeners.add(listener);
-    return () => metaChangedListeners.delete(listener);
+function restoreTaskDeadline(meta: RunMeta): void {
+    if (meta.status !== "running" && meta.status !== "orphaned") return;
+    meta.timing ??= { graceMs: 0 };
+    meta.timing.ceilingAt = taskDeadline(meta.startedAt, meta.timing.ceilingAt);
 }
 
 export function readMeta(id: string): RunMeta | undefined {
     try {
         registryIo.metadataFileReads += 1;
         const meta = JSON.parse(readFileSync(metaPathFor(id), "utf-8")) as RunMeta;
+        restoreTaskDeadline(meta);
         metaCache.set(id, meta);
         return meta;
     } catch (error) {
@@ -1276,6 +1380,7 @@ export interface RemoveMetaArtifactsOptions {
      * only its volatile log, metadata, and task scratch are reclaimed.
      */
     keepWorkspace?: boolean;
+    errors?: string[];
 }
 
 export function removeMetaArtifacts(meta: RunMeta, options: RemoveMetaArtifactsOptions = {}): boolean {
@@ -1286,24 +1391,29 @@ export function removeMetaArtifacts(meta: RunMeta, options: RemoveMetaArtifactsO
         // conversation's visible last word and could be continued as if this
         // attempt had never happened. A marker that cannot be published retains
         // the run (the throw below): the unsafe direction is deleting both.
+        // Called under the conversation mutation lock by both retention sweeps.
+        if (assignmentRetainsEvidence(meta)) throw new Error("Assignment outcome or uncertain writer still retains this run's evidence.");
+        const scratch = meta.taskRuntime && meta.taskScratch && dirname(meta.taskScratch) === realpathSync(tmpdir()) &&
+            /^pi-task-scratch-[a-z0-9]{6}$/i.test(basename(meta.taskScratch)) ? meta.taskScratch : undefined;
+        if (meta.timing?.stopReason || meta.recipe?.workspace || scratch) retainResult(meta, logPathFor(meta.id), scratch);
+        const workspace = meta.recipe?.workspace;
+        if (workspace) reclaimWorkspace(workspace, meta.id);
         recordArchiveStatusTombstone(meta);
         removeRunDirectory(meta.id);
-        if (!options.keepWorkspace
+        if (!workspace && !meta.timing?.stopReason && !options.keepWorkspace
             && meta.taskRuntime && /^sa_[a-z0-9]+_[a-z0-9]+$/i.test(meta.id) && meta.cwd === taskWorkspaceDir(meta.id)) {
             rmSync(taskWorkspaceDir(meta.id), { recursive: true, force: true });
         }
-        if (meta.taskRuntime && meta.taskScratch && dirname(meta.taskScratch) === realpathSync(tmpdir()) && /^pi-task-scratch-[a-z0-9]{6}$/i.test(basename(meta.taskScratch))) {
-            rmSync(meta.taskScratch, { recursive: true, force: true });
+        if (scratch) {
+            rmSync(scratch, { recursive: true, force: true });
         }
-        metaCache.delete(meta.id);
         removeIndexEntry(join(baseDir(), "by-parent", String(meta.spawnPid)), meta.id);
         removeIndexEntry(join(baseDir(), "by-parent-active", String(meta.spawnPid)), meta.id);
         removeIndexEntry(join(baseDir(), "by-origin", originKey(originOf(meta))), meta.id);
-        for (const listener of metaChangedListeners) {
-            try { listener(); } catch { /* best effort */ }
-        }
+        notifyRunRemoved(meta.id, meta);
         return true;
-    } catch {
+    } catch (error) {
+        options.errors?.push(meta.cwd + ": " + String(error));
         return false;
     }
 }
@@ -1313,7 +1423,7 @@ export function removeMetaArtifacts(meta: RunMeta, options: RemoveMetaArtifactsO
  * whose raw log/run directory was already reclaimed. The volatile record wins
  * whenever both exist, so a reclaimed log never hides the live one.
  */
-export function listMetas(): RunMeta[] {
+export function listMetas(options: { includeArchived?: boolean } = {}): RunMeta[] {
     let ids: string[] = [];
     try {
         registryIo.fullDirectoryReads += 1;
@@ -1329,7 +1439,7 @@ export function listMetas(): RunMeta[] {
         if (!meta) continue;
         metas.push(meta);
     }
-    for (const meta of listArchivedAttempts()) {
+    for (const meta of options.includeArchived === false ? [] : listArchivedAttempts()) {
         if (seen.has(meta.id)) continue;
         seen.add(meta.id);
         metas.push(meta);
@@ -1577,6 +1687,7 @@ export function inspectRunMeta(id: string): { kind: "ok"; meta: RunMeta } | { ki
         metaCache.delete(id);
         return { kind: "unreadable", detail: `invalid metadata: ${invalid}` };
     }
+    restoreTaskDeadline(meta);
     metaCache.set(id, meta);
     return { kind: "ok", meta };
 }
@@ -1813,11 +1924,9 @@ export function isDismissed(meta: Pick<RunMeta, "dismissedAt">): boolean {
 export function dismissRun(id: string, at: number = Date.now()): RunMeta | undefined {
     const meta = readMeta(id);
     if (!meta) return undefined;
-    if (meta.dismissedAt === undefined) {
-        meta.dismissedAt = at;
-        writeMeta(meta);
-    }
-    return meta;
+    return writeMeta(meta, {
+        patch: current => current.dismissedAt === undefined ? { dismissedAt: at } : undefined,
+    }) ?? readMeta(id);
 }
 
 /**
