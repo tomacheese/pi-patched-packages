@@ -1,8 +1,8 @@
 diff --git a/src/goal-state.ts b/src/goal-state.ts
-index 9afe1b6..ef1eea0 100644
+index 355e4b81..607d74d4 100644
 --- a/src/goal-state.ts
 +++ b/src/goal-state.ts
-@@ -36,6 +36,8 @@ export interface ContinuationState {
+@@ -37,6 +37,8 @@ export interface ContinuationState {
    lastProgressAt?: number;
    noProgressRetries: number;
    blocked: boolean;
@@ -11,7 +11,7 @@ index 9afe1b6..ef1eea0 100644
    updatedAt: number;
  }
  
-@@ -95,6 +97,7 @@ function isContinuationState(value: unknown): value is ContinuationState {
+@@ -105,6 +107,7 @@ function isContinuationState(value: unknown): value is ContinuationState {
      Number.isInteger(candidate.noProgressRetries) &&
      candidate.noProgressRetries >= 0 &&
      typeof candidate.blocked === "boolean" &&
@@ -20,28 +20,28 @@ index 9afe1b6..ef1eea0 100644
    );
  }
 diff --git a/src/index.ts b/src/index.ts
-index a592b99..dec12b0 100644
+index e43aef09..5cc0617e 100644
 --- a/src/index.ts
 +++ b/src/index.ts
-@@ -32,7 +32,7 @@ import { continuationEvidence, type ContinuationEvidence } from "./continuation.
- import { permissionBlockerKey } from "./shared-permission-blocker.js";
- import { currentPermissionHold as readPermissionHold, logicalPermissionBlockerKey, MAX_PERMISSION_BLOCKERS, MAX_PERMISSION_RECORDS, permissionHoldRecord, permissionInstruction, permissionRecord, permissionResolvedRecord, reportedPermissionBlockers, reportedPermissionGap, reportedPermissionResolutions, type PermissionHold } from "./permission-hold.js";
+@@ -32,7 +32,7 @@ import {
+ import { continuationEvidence, type ContinuationEvidence } from "./continuation.js";
+ import { currentPermissionHold, logicalPermissionBlockerKey, MAX_PERMISSION_BLOCKERS, MAX_PERMISSION_RECORDS, permissionGapRecord, permissionHoldRecord, reportedPermissionBlockers, reportedPermissionGap, type PermissionHold } from "./permission-hold.js";
  import { publishGoalGuidance } from "./prompt.js";
 -import { providerLimitResetMs } from "./provider-limit.js";
 +import { isAuthFailureMessage, providerLimitResetMs } from "./provider-limit.js";
  import { observeGoalStall } from "./stall.js";
  import {
    flattenObjectiveForRail,
-@@ -409,6 +409,8 @@ export default function (pi: ExtensionAPI): void {
+@@ -449,6 +449,8 @@ export default function (pi: ExtensionAPI): void {
    let providerLimitStreak = 0;
    /** Epoch ms before which a limited provider is known not to answer (from a reset hint); 0 when unknown. */
    let providerLimitResetAt = 0;
 +  /** The last run ended because the login was rejected; consumed when the run settles. */
 +  let authFailurePending = false;
-   let preferences: GoalPreferences = { autoContinue: true, conversationalResume: true, pauseOnEscape: true, pauseOnAgentReportedPermission: true };
-   // Keep the audit trail. The opt-out only changes which reports can force a Goal hold.
-   const currentPermissionHold = (ctx: ExtensionContext, goalId: string): PermissionHold => {
-@@ -1557,7 +1559,9 @@ export default function (pi: ExtensionAPI): void {
+   let preferences: GoalPreferences = { autoContinue: true, conversationalResume: true, pauseOnEscape: true, autoStartFromOutcome: false };
+   /** Background items active when each pending blocking question started, keyed by tool call id. */
+   const pendingQuestions = new Map<string, Map<string, BackgroundWorkItem>>();
+@@ -1834,7 +1836,9 @@ export default function (pi: ExtensionAPI): void {
        const resetMs = providerLimitResetMs(lastAssistantError(event.messages));
        if (resetMs !== undefined) providerLimitResetAt = Date.now() + resetMs;
      }
@@ -52,7 +52,7 @@ index a592b99..dec12b0 100644
      // Only an observed editor Escape with pause disabled exempts this abort.
      // Unknown interrupt sources retain the safety fallback on every host.
      if (wasTurnAborted(event.messages) && !escapeAbortIsSuppressed()) {
-@@ -1684,6 +1688,22 @@ export default function (pi: ExtensionAPI): void {
+@@ -1927,6 +1931,22 @@ export default function (pi: ExtensionAPI): void {
          return;
        }
      }
@@ -76,7 +76,7 @@ index a592b99..dec12b0 100644
      if (!evidence) {
        scheduleIdleContinuation(goal, ctx, "continuation", snapshot);
 diff --git a/src/provider-limit.ts b/src/provider-limit.ts
-index ecde6b1..afc4027 100644
+index ecde6b17..afc40270 100644
 --- a/src/provider-limit.ts
 +++ b/src/provider-limit.ts
 @@ -11,3 +11,12 @@ export function providerLimitResetMs(message: unknown): number | undefined {

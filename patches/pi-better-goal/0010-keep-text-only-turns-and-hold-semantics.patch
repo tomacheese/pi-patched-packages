@@ -1,5 +1,5 @@
 diff --git a/src/continuation.ts b/src/continuation.ts
-index 2995a11..fe927bd 100644
+index 2995a11b..fe927bdd 100644
 --- a/src/continuation.ts
 +++ b/src/continuation.ts
 @@ -110,7 +110,7 @@ export function continuationEvidence(messages: readonly unknown[]): Continuation
@@ -12,10 +12,10 @@ index 2995a11..fe927bd 100644
    if (idleOnly) {
      return { ...IDLE_ONLY_EVIDENCE, idleOnly: true };
 diff --git a/src/index.ts b/src/index.ts
-index 29e97da..049ca72 100644
+index 165f45d2..63b2d1fd 100644
 --- a/src/index.ts
 +++ b/src/index.ts
-@@ -700,10 +700,6 @@ export default function (pi: ExtensionAPI): void {
+@@ -711,10 +711,6 @@ export default function (pi: ExtensionAPI): void {
        idleContinuationTimer = undefined;
      }
      idleContinuationSignature = "";
@@ -26,7 +26,7 @@ index 29e97da..049ca72 100644
    }
  
    const scheduleIdleContinuation = (
-@@ -1776,12 +1772,7 @@ export default function (pi: ExtensionAPI): void {
+@@ -2018,12 +2014,7 @@ export default function (pi: ExtensionAPI): void {
        return;
      }
      const previous = currentContinuationState(ctx, goal.goalId) ?? createContinuationState(goal.goalId);
@@ -41,7 +41,7 @@ index 29e97da..049ca72 100644
      const noProgressRetries = repeated ? previous.noProgressRetries + 1 : 0;
      // Waiting is not stuck: an idle-only streak backs off (see idleOnlyDelay) but never holds the goal.
 diff --git a/src/provider-limit.ts b/src/provider-limit.ts
-index 8cd7178..0e05543 100644
+index 8cd7178e..0e055434 100644
 --- a/src/provider-limit.ts
 +++ b/src/provider-limit.ts
 @@ -5,7 +5,7 @@
