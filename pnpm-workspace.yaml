@@ -7,3 +7,9 @@ allowBuilds:
   protobufjs: false
 minimumReleaseAgeExclude:
   - '@book000/*'
+overrides:
+  # pi-codex-native@0.3.13 declares file:../ deps that pnpm refuses to resolve; they are bundled in the tarball.
+  '@luan.sh/pi-libtui': '-'
+  '@luan.sh/pi-xsettings': '-'
+  '@luan.sh/pi-libactions': '-'
+  '@luan.sh/pi-developer-messages': '-'
