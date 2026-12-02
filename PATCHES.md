@@ -17,24 +17,20 @@ Upstream packages with the local patches applied (see `patches/` on `master`).
 
 ## pi-better-goal
 
-- upstream: 0.12.2
-- patch: 0001-permission-hold-reported-failures.patch sha256:14a3cb7fd3c9d275c1e081adb4845122f55c3f853a5e16424fb9fa947bf6fa2e
-- patch: 0002-recover-plain-language-goals.patch sha256:1bbd4fd7b5e41cf940d0baec49b634161c3a4c253ff998e2ec1c91ed8f4f47f3
-- patch: 0003-usage-limit-not-no-progress.patch sha256:e468c6fd41acff5724f41537175dd1df22cb542a2a4cf8e1ee2729724abdacc0
-- patch: 0004-usage-limit-reset-hint.patch sha256:79a07e7c79a7519bb212e3af43e6915993d4612d4f1dafa7d5f4ae970dbd8b46
-- patch: 0005-hold-on-authentication-failure.patch sha256:5af238872651ca950479fb95438814ef212c13e05f2b80571babffabe199c097
-- patch: 0006-idle-only-turns-back-off.patch sha256:148887c3dec2651b12e4d516183b87ff56bf86f7cd4896934ffa63c3ec605771
-- patch: 0007-release-stale-no-progress-hold.patch sha256:ab5348bb2582e4d6c1d727e6ac61feb36739eb98244ba0297a9218b5011c8134
-- patch: 0008-standing-goal-not-completed-by-tool.patch sha256:02ad9f64254ff4296ec870b465d2e5ec3a9c9ec491d32c9a61154cc8238734d3
-- patch: 0009-tighten-auth-and-standing-goal-matchers.patch sha256:e980c0e29b2a2afb7a056d91f8e216a619650cb56e985ef2eab14fe79c8620c6
-- patch: 0010-keep-text-only-turns-and-hold-semantics.patch sha256:c112114791d0249266000ff26f033087bad96156ca781750659e27042c836003
+- upstream: 0.18.3
+- patch: 0002-recover-plain-language-goals.patch sha256:71bcaafb8af8eef1f61457e3cea9f14ec65b663b2c256ca9af1fb5bf9f917aca
+- patch: 0003-usage-limit-not-no-progress.patch sha256:7ffe9cab0b741f7e6f0238e1cf5b20930b041ebbe3a1a14665978b0e546ad9ab
+- patch: 0004-usage-limit-reset-hint.patch sha256:dc1ee2e3378255030a769901aad8237b545d802b07845be827983162d4dbb1c2
+- patch: 0005-hold-on-authentication-failure.patch sha256:d0778bce5028f9415df4872088ffc8ff07c21eae6ea75a20a027c48a0d227187
+- patch: 0006-idle-only-turns-back-off.patch sha256:89d17e6396475c0e4d90a6bc8734aaf01caa8ff8a5f932d1fae780b09acde3bf
+- patch: 0007-release-stale-no-progress-hold.patch sha256:34e08767d6f9da2be39701b68c1e3a35af5416877f81622137e55ecc5199a3fa
+- patch: 0008-standing-goal-not-completed-by-tool.patch sha256:6804701ff8b28404289ee49356e53e304c991056662d33dd75a55e48f18e66c8
+- patch: 0009-tighten-auth-and-standing-goal-matchers.patch sha256:4792317e77a50620b48635c3ed79ffca107d6fb236713efd38d3fb671913b3b4
+- patch: 0010-keep-text-only-turns-and-hold-semantics.patch sha256:b57aa76170be7759d05dc5718850b4e102b6831c2b7ab79776963592123e6033
 - file: src/continuation.ts sha256:faee944ff470f05471ad734b5516ba34d2ee8110313a77d909b2f7fe0ae82ddc
-- file: src/goal-state.ts sha256:69d370797e3604f70846f423ccb47657ab5139758ec8d89c6ee874b3e15581ab
-- file: src/index.ts sha256:80e1c3f12e442bf94e8b65f7f1daff644b7b36367b746842d9cd994178f9b55a
-- file: src/permission-hold.ts sha256:d9207f226edad7481731e65b5fbda6e20b559a08d7e0f1f00ccf209981bb02f0
-- file: src/preferences.ts sha256:b7db1e79d89613627b71a3cdbe22af5a07c260a973edafec32c340158b35dc5b
+- file: src/goal-state.ts sha256:30bf8c95e0a950e88299121877e51287ffc83d1bf23652da11fc651dfd9e5aa3
+- file: src/index.ts sha256:a197bad42fa080dd1c685431a0feee6ddce833cf9c83126c5d3d95e7c390339b
 - file: src/provider-limit.ts sha256:5d748fce2cde64c203f303f3b54a704d2548fa2090056a336351cf4c77dd1a03
-- file: src/settings-page.ts sha256:4775147ad61d08e76f0863bded85d5d8310a39b5a10d33ccdb22de6b52a83697
 
 ## pi-better-subagents
 

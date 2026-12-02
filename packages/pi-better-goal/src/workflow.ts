@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { parse } from "yaml";
+import { EXTENSION_NAME, type GoalSnapshot } from "./types.js";
 
 export const WORKFLOW_ENTRY_TYPE = "pi-better-workflow";
 
@@ -83,10 +84,21 @@ export function workflowEntry(owner: WorkflowOwner | null) {
     : { version: 1, kind: "set" as const, owner };
 }
 
-export function currentWorkflowOwner(entries: Iterable<SessionEntryLike>): WorkflowOwner | null {
+export function currentWorkflowOwner(entries: Iterable<SessionEntryLike>, atGoalStart?: string): WorkflowOwner | null {
   let owner: WorkflowOwner | null = null;
+  let awaitingInitialBinding = false;
   for (const entry of entries) {
-    if (entry.type !== "custom" || entry.customType !== WORKFLOW_ENTRY_TYPE) continue;
+    if (awaitingInitialBinding && (entry.type === "message" || entry.customType === EXTENSION_NAME)) return null;
+    if (entry.type !== "custom") continue;
+    if (atGoalStart && entry.customType === EXTENSION_NAME) {
+      const data = entry.data as { kind?: string; goal?: { goalId?: string; status?: string } } | null;
+      if (data?.kind === "set" && data.goal?.goalId === atGoalStart) {
+        // Automatic Goals inherit the active owner. Explicit skill Goals record it just after creation.
+        if (owner) return owner;
+        awaitingInitialBinding = true;
+      }
+    }
+    if (entry.customType !== WORKFLOW_ENTRY_TYPE) continue;
     const data = entry.data as { version?: unknown; kind?: unknown; owner?: Partial<WorkflowOwner> } | null;
     if (data?.version !== 1) continue;
     if (data.kind === "clear") owner = null;
@@ -94,8 +106,15 @@ export function currentWorkflowOwner(entries: Iterable<SessionEntryLike>): Workf
       typeof data.owner.path === "string" && data.owner.role === "coordinator" && data.owner.planOwner === "workflow") {
       owner = data.owner as WorkflowOwner;
     }
+    if (awaitingInitialBinding) return owner;
   }
-  return owner;
+  return atGoalStart ? null : owner;
+}
+
+export function restoredWorkflowMatches(goal: GoalSnapshot, entries: Iterable<SessionEntryLike>, restored: WorkflowOwner | null): boolean {
+  const original = goal.workflowBinding === undefined ? currentWorkflowOwner(entries, goal.goalId) : goal.workflowBinding;
+  if (goal.workflowBinding === undefined && !original) return true;
+  return original?.name === restored?.name && original?.path === restored?.path;
 }
 
 export function skillCommandName(text: string): string | null {

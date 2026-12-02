@@ -4,17 +4,21 @@ import { dirname, join } from "node:path";
 import { isPermissionBlocker, permissionBlockerKey, type PermissionBlocker } from "./shared-permission-blocker.js";
 import { EXTENSION_NAME } from "./types.js";
 
+/**
+ * Permission failure reports are diagnostics. This ledger records observed
+ * blockers so `/goal` and `get_goal` can show them; it never pauses a goal,
+ * limits resume, suppresses continuation/wakes/audits, or grants permission.
+ * Tool and sandbox enforcement remain the only authority.
+ */
 export const MAX_PERMISSION_BLOCKERS = 32;
 export const MAX_PERMISSION_RECORDS = 128;
 
 export type PermissionRecord =
   | { version: 1; kind: "permission-hold"; goalId: string; blocker: PermissionBlocker; at: number }
-  | { version: 1; kind: "permission-release" | "permission-retry-finished" | "permission-gap"; goalId: string; at: number }
-  | { version: 1; kind: "permission-resolved"; goalId: string; blocker: PermissionBlocker; resolution: "recovered" | "superseded"; resolvedAt: number; at: number };
+  | { version: 1; kind: "permission-release" | "permission-retry-finished" | "permission-gap"; goalId: string; at: number };
 
 export interface PermissionHold {
   blockers: PermissionBlocker[];
-  retryPending: boolean;
   recordCount: number;
   saturated: boolean;
 }
@@ -27,10 +31,9 @@ export function logicalPermissionBlockerKey(blocker: PermissionBlocker): string 
   });
 }
 
-/** Replay only compact goal-owned authority records, independently of progress resets. */
+/** Replay the goal's compact diagnostic records, independently of progress resets. */
 export function currentPermissionHold(ctx: ExtensionContext, goalId: string): PermissionHold {
   const blockers = new Map<string, PermissionBlocker>();
-  let retryPending = false;
   let recordCount = 0;
   let saturated = false;
   for (const entry of ctx.sessionManager.getBranch()) {
@@ -38,13 +41,10 @@ export function currentPermissionHold(ctx: ExtensionContext, goalId: string): Pe
     const data = entry.data as Partial<PermissionRecord>;
     // Only attributable authority records can make this goal's retry scope incomplete.
     if (data.goalId !== goalId || (data.kind !== "permission-hold" && data.kind !== "permission-release" &&
-        data.kind !== "permission-retry-finished" && data.kind !== "permission-gap" && data.kind !== "permission-resolved")) continue;
+        data.kind !== "permission-retry-finished" && data.kind !== "permission-gap")) continue;
     if (data.version !== 1 || typeof data.at !== "number" || !Number.isFinite(data.at) ||
-        ((data.kind === "permission-hold" || data.kind === "permission-resolved") && !isPermissionBlocker(data.blocker)) ||
-        (data.kind === "permission-resolved" && (data.resolution !== "recovered" && data.resolution !== "superseded" ||
-          typeof data.resolvedAt !== "number" || !Number.isFinite(data.resolvedAt)))) {
+        (data.kind === "permission-hold" && !isPermissionBlocker(data.blocker))) {
       saturated = true;
-      retryPending = false;
       recordCount += 1;
       continue;
     }
@@ -52,26 +52,15 @@ export function currentPermissionHold(ctx: ExtensionContext, goalId: string): Pe
       const key = logicalPermissionBlockerKey(data.blocker);
       if (blockers.has(key) || blockers.size < MAX_PERMISSION_BLOCKERS) blockers.set(key, compactBlocker(data.blocker));
       else saturated = true;
-      retryPending = false;
-    } else if (data.kind === "permission-resolved" && isPermissionBlocker(data.blocker)) {
-      const key = logicalPermissionBlockerKey(data.blocker);
-      if (blockers.has(key) && permissionBlockerKey(blockers.get(key)!) === permissionBlockerKey(compactBlocker(data.blocker))) {
-        blockers.delete(key);
-        retryPending = false;
-      }
-    } else if (data.kind === "permission-release" && blockers.size > 0) {
-      retryPending = !saturated;
-    } else if (data.kind === "permission-retry-finished") {
-      retryPending = false;
     } else if (data.kind === "permission-gap") {
       saturated = true;
-      retryPending = false;
-    } else continue;
+    }
+    // Legacy release records remain countable history but carry no authority.
     recordCount += 1;
-    // Reserve room to record an incomplete scope and consume an outstanding release.
+    // Reserve room to record an incomplete scope.
     if (recordCount >= MAX_PERMISSION_RECORDS - 2) saturated = true;
   }
-  return { blockers: [...blockers.values()], retryPending, recordCount, saturated };
+  return { blockers: [...blockers.values()], recordCount, saturated };
 }
 
 function compactBlocker(blocker: PermissionBlocker): PermissionBlocker {
@@ -133,51 +122,16 @@ export function reportedPermissionBlockers(pi: ExtensionAPI, toolName: string, d
   return reports.map(compactBlocker);
 }
 
-export interface VerifiedPermissionResolution {
-  blocker: PermissionBlocker;
-  resolution: "recovered" | "superseded";
-  resolvedAt: number;
-}
-
-/** Only the registered worker tool producer may supply recovery evidence. */
-export function reportedPermissionResolutions(pi: ExtensionAPI, toolName: string, details: unknown): VerifiedPermissionResolution[] {
-  if (!isParentBlockerProducer(pi, toolName) || !details || typeof details !== "object") return [];
-  const records = (details as { permissionResolutions?: unknown }).permissionResolutions;
-  if (!Array.isArray(records) || records.length > MAX_PERMISSION_BLOCKERS) return [];
-  if (!records.every((entry) => entry && typeof entry === "object" && !Array.isArray(entry) &&
-    Reflect.ownKeys(entry).every(k => k === "blocker" || k === "resolution" || k === "resolvedAt") &&
-    isPermissionBlocker(entry.blocker) && entry.blocker.context === "worker" &&
-    (entry.resolution === "recovered" || entry.resolution === "superseded") &&
-    typeof entry.resolvedAt === "number" && Number.isFinite(entry.resolvedAt) && entry.resolvedAt > 0)) return [];
-  return records.map(entry => ({ blocker: compactBlocker(entry.blocker), resolution: entry.resolution, resolvedAt: entry.resolvedAt }));
-}
-
-export function permissionResolvedRecord(goalId: string, resolution: VerifiedPermissionResolution): PermissionRecord {
-  return { version: 1, kind: "permission-resolved", goalId, blocker: compactBlocker(resolution.blocker),
-    resolution: resolution.resolution, resolvedAt: resolution.resolvedAt, at: Math.floor(Date.now() / 1000) };
-}
-
 export function reportedPermissionGap(pi: ExtensionAPI, toolName: string, details: unknown): boolean {
   if (!isParentBlockerProducer(pi, toolName) || !details || typeof details !== "object") return false;
   const omitted = (details as { permissionBlockersOmitted?: unknown }).permissionBlockersOmitted;
   return typeof omitted === "number" && Number.isSafeInteger(omitted) && omitted > 0;
 }
 
-export function permissionRecord(goalId: string, kind: "permission-release" | "permission-retry-finished" | "permission-gap"): PermissionRecord {
-  return { version: 1, kind, goalId, at: Math.floor(Date.now() / 1000) };
+export function permissionGapRecord(goalId: string): PermissionRecord {
+  return { version: 1, kind: "permission-gap", goalId, at: Math.floor(Date.now() / 1000) };
 }
 
 export function permissionHoldRecord(goalId: string, blocker: PermissionBlocker): PermissionRecord {
   return { version: 1, kind: "permission-hold", goalId, blocker: compactBlocker(blocker), at: Math.floor(Date.now() / 1000) };
-}
-
-export function permissionInstruction(hold: PermissionHold): string {
-  return [
-    hold.retryPending
-      ? "The human explicitly released ONE bounded retry of the held operation and scope below. This is not a permission grant or evidence of success."
-      : "The goal is paused for a permission blocker. Answer ordinary questions, but do not advance goal or workflow work. Only /goal resume or alt+g releases one bounded retry; goal_resume cannot release it.",
-    ...hold.blockers.map((blocker) => `- ${blocker.context}: ${blocker.resource}; operation=${blocker.operation}; basis=${blocker.basis}; remoteOutcome=${blocker.remoteOutcome}` +
-      (blocker.runId ? `; runId=${blocker.runId}` : "") + (blocker.policySnapshotId ? `; policySnapshotId=${blocker.policySnapshotId}` : "")),
-    "Keep the same operation and scope. Do not switch to foreground execution, copy credentials, change authentication, or broaden permissions. Changed worker settings require a fresh worker; retain the logical operation identity. Runtime-observed refusals and agent-reported blockers are distinct. Unknown remote outcome is never evidence of success.",
-  ].join("\n");
 }
