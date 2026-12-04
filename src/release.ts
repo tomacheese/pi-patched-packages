@@ -195,8 +195,10 @@ export function renderCommitMessage(
 
 /**
  * Hashes every file of a tree, skipping the names in `EXCLUDED_NAMES`.
+ * Only the owner executable bit is compared besides content, because that is
+ * all git records and other permission bits depend on the umask.
  * @param root Tree root
- * @returns Map of POSIX relative path to SHA-256
+ * @returns Map of POSIX relative path to SHA-256, suffixed with `:x` for executable files
  */
 export async function hashTree(root: string): Promise<Map<string, string>> {
   const result = new Map<string, string>()
@@ -211,12 +213,12 @@ export async function hashTree(root: string): Promise<Map<string, string>> {
         await walk(full)
       } else {
         const relative = path.relative(root, full).split(path.sep).join('/')
-        result.set(
-          relative,
-          createHash('sha256')
-            .update(await fs.readFile(full))
-            .digest('hex')
-        )
+        const digest = createHash('sha256')
+          .update(await fs.readFile(full))
+          .digest('hex')
+        const { mode } = await fs.stat(full)
+        const executable = (mode & 0o100) !== 0
+        result.set(relative, executable ? `${digest}:x` : digest)
       }
     }
   }

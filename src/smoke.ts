@@ -159,7 +159,8 @@ async function checkPatchEffects(
 /**
  * Guards the patched `pi-better-subagents` failure model: a bash failure
  * summary must end with the output tail, and a failure repeated after a file
- * edit must start a new group that is recovered with the rest. Throws when the
+ * edit must start a new group that is recovered with the rest, and a huge last
+ * output line must be trimmed within a time bound. Throws when the
  * child script exits non-zero.
  * @param outDir Dist directory
  */
@@ -213,6 +214,15 @@ function checkIncidentModel(outDir: string): void {
     foldToolEnd(model, { toolCallId: 'ok', toolName: 'bash', isError: false, args: { command: 'pytest -x tests/' },
       result: { content: [{ type: 'text', text: 'ok' }], details: { exitCode: 0 } } }, '/w', 'ev', sink)
     if (recovered.length !== 2) throw new Error('expected a recovery per failure group, got ' + recovered.length)
+    const longSummaries = []
+    const longSink = { ...sink, observe: (batch) => { longSummaries.push(...batch.map((e) => e.summary)); return { observations: {} } } }
+    const started = Date.now()
+    foldToolEnd(newIncidentModel(false), { toolCallId: 'long', toolName: 'bash', isError: true, args: { command: 'pytest' },
+      result: { content: [{ type: 'text', text: 'あ'.repeat(200000) + '\nCommand exited with code 1' }], details: { exitCode: 1 } } }, '/w', 'ev', longSink)
+    const elapsed = Date.now() - started
+    const longSummary = longSummaries.at(-1)
+    if (longSummary !== 'bash exit 1 · pytest → ' + 'あ'.repeat(32)) throw new Error('long tail summary is wrong: ' + longSummary)
+    if (elapsed > 1000) throw new Error('long tail summary took ' + elapsed + ' ms')
   `
   execFileSync(
     process.execPath,
@@ -355,6 +365,9 @@ async function checkLoopMonitorPatches(outDir: string): Promise<void> {
   }
   const entry = await fs.readFile(path.join(dist, 'index.js'), 'utf8')
   if (entry.includes('"monitor:started"')) {
+    throw new Error(
+      'pi-loop-monitor index.js registers a monitor:started listener'
+    )
   }
   console.log('loop monitor patches: ok')
 }

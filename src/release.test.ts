@@ -137,6 +137,22 @@ describe('pure helpers', () => {
       await fs.rm(tmp, { recursive: true, force: true })
     }
   })
+
+  it('treats an executable-bit change as a difference but ignores other permission bits', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ppp-mode-'))
+    try {
+      const file = path.join(tmp, 'bin', 'run.sh')
+      await write(file, '#!/bin/sh')
+      await fs.chmod(file, 0o644)
+      const plain = await hashTree(tmp)
+      await fs.chmod(file, 0o664)
+      expect(treesEqual(plain, await hashTree(tmp))).toBe(true)
+      await fs.chmod(file, 0o755)
+      expect(treesEqual(plain, await hashTree(tmp))).toBe(false)
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('runRelease against a bare remote', () => {
