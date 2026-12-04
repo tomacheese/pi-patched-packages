@@ -320,7 +320,13 @@ function bashFailureSummary(row: any, fallback: string): string {
     const head = `bash exit ${code}${command ? ` · ${command}` : ""}`;
     // Keep the end of the tail within the byte budget (multibyte text is wider than its length).
     const budget = BASH_SUMMARY_BYTES - Buffer.byteLength(head) - 3;
-    while (tail && Buffer.byteLength(tail) > budget) tail = tail.slice(1);
+    const chars = Array.from(tail);
+    let kept = chars.length;
+    for (let bytes = 0; kept > 0; kept--) {
+        bytes += Buffer.byteLength(chars[kept - 1]);
+        if (bytes > budget) break;
+    }
+    tail = chars.slice(kept).join("");
     return tail && budget > 0 ? `${head} → ${tail}` : head;
 }
 

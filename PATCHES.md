@@ -40,8 +40,9 @@ Upstream packages with the local patches applied (see `patches/` on `master`).
 - patch: 0004-count-fix-loop-failures-per-edit-epoch.patch sha256:1c2ee7e2302255f8ad29970583c17cce6bc9c43c57102d1569647f33b97c9e69
 - patch: 0005-preflight-failure-cause-in-exit-summary.patch sha256:d62953c0a718a21cfa5fbc6fc27e72a022534152ec19d833cd816802b4ac2bbc
 - patch: 0006-mask-bash-summary-secrets.patch sha256:a810c05ba3140fbbd9e0bf8030d59c548e21539fce8f58bbc62152d845f7a12b
+- patch: 0007-linear-bash-summary-tail.patch sha256:3f1f8176b9052cd4e32fe5f13675240b93473370069c8c52090313bde73dcf31
 - file: finalization.ts sha256:2675b78cda7f7b1a9f714fca7420433194b2d461552f5089a1a974aab3034097
-- file: incident-model.ts sha256:76a6605e41b4c59f0121e06588570a1f0a3e302a932f9fcd450861b4df71a44a
+- file: incident-model.ts sha256:bfaf78428d2a7cec3a4523568c5057f8d2fe3fa265fbbd880b0f9a7e339ddc5e
 - file: shared-failure-observations.ts sha256:7cdac22f339658f3e4fc4b3d0be4f8c5453f11ff7b74c91e0d3991c030384459
 - file: tools.ts sha256:d93a55a95ccdd9b7354a4b1047933bd1b58ccd1a647c9a933dcd8eefd318d909
 
