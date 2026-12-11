@@ -222,8 +222,8 @@ importers:
         specifier: 0.18.3
         version: 0.18.3(@earendil-works/pi-coding-agent@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(ws@8.23.1))(@earendil-works/pi-tui@1.8.0)(typebox@1.3.27)
       pi-better-subagents:
-        specifier: 0.41.0
-        version: 0.41.0(@earendil-works/pi-ai@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(undici@8.14.1)(ws@8.23.1))(@earendil-works/pi-coding-agent@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(ws@8.23.1))(@earendil-works/pi-tui@1.8.0)
+        specifier: 0.44.4
+        version: 0.44.4(@earendil-works/pi-ai@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(undici@8.14.1)(ws@8.23.1))(@earendil-works/pi-coding-agent@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(ws@8.23.1))(@earendil-works/pi-tui@1.8.0)(typebox@1.3.27)
       pi-codex-native:
         specifier: 0.3.13
         version: 0.3.13(@earendil-works/pi-agent-core@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(undici@8.14.1)(ws@8.23.1))(@earendil-works/pi-ai@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(undici@8.14.1)(ws@8.23.1))(@earendil-works/pi-coding-agent@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(ws@8.23.1))(@earendil-works/pi-tui@1.8.0)(typebox@1.3.27)
@@ -891,6 +891,11 @@ packages:
 
   '@keyv/serialize@1.1.1':
     resolution: {integrity: sha512-dXn3FZhPv0US+7dtJsIi2R+c7qWYiReoEh5zUntWCf4oSpMNib8FDhSoed6m3QyZdx5hK7iLFkYk3rNxwt8vTA==}
+
+  '@koromix/koffi-win32-x64@3.4.0':
+    resolution: {integrity: sha512-wYmu8Oj8wsCqflLbiqS/s/quoYaonIr/K50o9YQljRUT0qMFGO8gI1JczHwdGHbfZkksJg9GRIiKN6tsyQxNqA==}
+    cpu: [x64]
+    os: [win32]
 
   '@parcel/watcher-android-arm64@2.6.0':
     resolution: {integrity: sha512-trgpLSCKRC/huFjXX/Smh+0sWe4+YtKfktIToiMl59ghz7z+qkH6kMvNnUbLyRs9N11t8l4svSCs1+5B3rOAhA==}
@@ -2496,8 +2501,17 @@ packages:
       typebox:
         optional: true
 
-  pi-better-subagents@0.41.0:
-    resolution: {integrity: sha512-MlJGpKm2G20qqwmHljcRitVUZdqg616HPLUo5POmFZBxLo8MT+9QU9/VqXiaUzwU40YGl4eqybFi27x7uCmnWg==}
+  pi-better-server@0.16.0:
+    resolution: {integrity: sha512-rXXGqWobqLl4MWltx3ONphR7N/7AJXK/HT9aUXglFVeOhmxFdjPmSa4O3fPflSnDVz6vPS3+KZzVq/JGnEXOEQ==}
+    engines: {node: '>=22.0.0'}
+    hasBin: true
+    peerDependencies:
+      '@earendil-works/pi-coding-agent': '>=0.82.0'
+      '@earendil-works/pi-tui': '*'
+      typebox: '*'
+
+  pi-better-subagents@0.44.4:
+    resolution: {integrity: sha512-tOSTUGCnRCrfLT5csaWX3N20YP5G39FCFfiTHWiM/YtBJtHWxc1nsmlMwirtoqP+D4BLNmqZ/xY3zYWKbPcy1A==}
     hasBin: true
     peerDependencies:
       '@earendil-works/pi-ai': '*'
@@ -3877,6 +3891,9 @@ snapshots:
       keyv: 5.6.0
 
   '@keyv/serialize@1.1.1': {}
+
+  '@koromix/koffi-win32-x64@3.4.0':
+    optional: true
 
   '@parcel/watcher-android-arm64@2.6.0':
     optional: true
@@ -5694,16 +5711,36 @@ snapshots:
       '@earendil-works/pi-tui': 1.8.0
       typebox: 1.3.27
 
-  pi-better-subagents@0.41.0(@earendil-works/pi-ai@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(undici@8.14.1)(ws@8.23.1))(@earendil-works/pi-coding-agent@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(ws@8.23.1))(@earendil-works/pi-tui@1.8.0):
+  pi-better-server@0.16.0(@earendil-works/pi-coding-agent@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(ws@8.23.1))(@earendil-works/pi-tui@1.8.0)(typebox@1.3.27):
+    dependencies:
+      '@earendil-works/pi-coding-agent': 1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(ws@8.23.1)
+      '@earendil-works/pi-tui': 1.8.0
+      proper-lockfile: 4.1.2
+      semver: 7.8.5
+      shell-quote: 1.12.0
+      smol-toml: 1.9.0
+      tsx: 4.23.15
+      typebox: 1.3.27
+      yaml: 2.9.1
+    optionalDependencies:
+      '@koromix/koffi-win32-x64': 3.4.0
+      fsevents: 2.3.3
+
+  pi-better-subagents@0.44.4(@earendil-works/pi-ai@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(undici@8.14.1)(ws@8.23.1))(@earendil-works/pi-coding-agent@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(ws@8.23.1))(@earendil-works/pi-tui@1.8.0)(typebox@1.3.27):
     dependencies:
       '@earendil-works/pi-ai': 1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(undici@8.14.1)(ws@8.23.1)
       '@earendil-works/pi-coding-agent': 1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(ws@8.23.1)
       '@earendil-works/pi-tui': 1.8.0
+      pi-better-server: 0.16.0(@earendil-works/pi-coding-agent@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(ws@8.23.1))(@earendil-works/pi-tui@1.8.0)(typebox@1.3.27)
       proper-lockfile: 4.1.2
       shell-quote: 1.12.0
       smol-toml: 1.9.0
       tsx: 4.23.15
       yaml: 2.9.1
+    optionalDependencies:
+      '@koromix/koffi-win32-x64': 3.4.0
+    transitivePeerDependencies:
+      - typebox
 
   pi-codex-native@0.3.13(@earendil-works/pi-agent-core@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(undici@8.14.1)(ws@8.23.1))(@earendil-works/pi-ai@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(undici@8.14.1)(ws@8.23.1))(@earendil-works/pi-coding-agent@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@8.1.1))(supports-color@8.1.1)(ws@8.23.1))(@earendil-works/pi-tui@1.8.0)(typebox@1.3.27):
     dependencies:
