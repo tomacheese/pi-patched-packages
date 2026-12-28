@@ -41,7 +41,7 @@ const BUILT: BuiltPackage[] = [
 ]
 
 describe('pure helpers', () => {
-  const md = (goal: string, patches: string[], agents = '0.18.0'): string =>
+  const md = (goal: string, patches: string[]): string =>
     [
       '## pi-better-goal',
       '',
@@ -50,7 +50,7 @@ describe('pure helpers', () => {
       '',
       '## pi-better-subagents',
       '',
-      `- upstream: ${agents}`,
+      '- upstream: 0.18.0',
       '',
     ].join('\n')
   const base = md('0.8.4', ['0001.patch'])
