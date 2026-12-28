@@ -15,6 +15,7 @@ function settleEdit(result: PendingEdit, done: (result: EditResult) => void, fai
 }
 
 export interface CatalogEditor {
+    setup?(): void;
     beginEdit?(id: string): void;
     onChange?(changed: () => void): void;
     get(): OperationList;
@@ -231,8 +232,11 @@ export function createCatalogComponent(
             && (entry.identity.scope === "bundled" || entry.identity.scope === "user" && entry.shadowed.some(source => source.scope === "bundled"));
     }
     function canResetDefinition(entry: OperationView | undefined): boolean {
-        return !!editor?.resetDefinition && !!entry && (entry.identity.scope === "bundled"
+        return !!editor?.resetDefinition && !!entry && entry.id !== "role.supervisor" && (entry.identity.scope === "bundled"
             || entry.identity.scope === "user" && entry.shadowed.some(source => source.scope === "bundled"));
+    }
+    function canEditSkills(entry: OperationView | undefined): boolean {
+        return !!editor?.changeSkills && !!entry?.skills && entry.id !== "role.supervisor";
     }
     function reset(entry = selected(), definition = false) {
         if (!entry || !(definition ? canResetDefinition(entry) : canReset(entry))) return;
@@ -252,7 +256,7 @@ export function createCatalogComponent(
         return [
             "model",
             "effort",
-            ...(editor?.changeSkills && entry?.skills ? ["skills" as const] : []),
+            ...(canEditSkills(entry) ? ["skills" as const] : []),
             ...(canReset(entry) ? ["reset" as const] : []),
         ];
     }
@@ -467,13 +471,13 @@ export function createCatalogComponent(
                             : current.identity.scope === "bundled" && !inherited ? "bundled" : field?.inherited ? "inherited" : "catalog";
                     return settingLines(label, field?.value ?? "(unset)", origin, Math.max(1, safeWidth - 4), settingRow === index ? "> " : "  ", theme);
                 }),
-                ...(editor.changeSkills && current.skills ? skillsSettingLines(current, Math.max(1, safeWidth - 4), settingRow === settingKeys(current).indexOf("skills") ? "> " : "  ", theme) : []),
+                ...(editor.changeSkills && current.skills ? skillsSettingLines(current, Math.max(1, safeWidth - 4), canEditSkills(current) && settingRow === settingKeys(current).indexOf("skills") ? "> " : "  ", theme) : []),
                 ...(canReset(current) ? [theme.fg(settingRow === settingKeys(current).indexOf("reset") ? "accent" : "muted", `${settingRow === settingKeys(current).indexOf("reset") ? "> " : "  "}Reset to bundled`), theme.fg("dim", "  Restores model/effort; keeps the role prompt.")] : []),
             ] : [];
             const detailLines = current ? detailRows(current, safeWidth, controls) : [];
             const keys = current ? settingKeys(current) : [];
             if (editor && mode === "detail") {
-                settingPositions = ["Model", "Effort", ...(editor.changeSkills && current?.skills ? ["Skills"] : []), ...(canReset(current) ? ["Reset to bundled"] : [])].map((label) => detailLines.findIndex((text) =>
+                settingPositions = ["Model", "Effort", ...(canEditSkills(current) ? ["Skills"] : []), ...(canReset(current) ? ["Reset to bundled"] : [])].map((label) => detailLines.findIndex((text) =>
                     new RegExp(`^  [> ] ${label}(?:\\s|$)`).test(text.replace(/\x1b\[[0-9;]*m/g, ""))));
                 if (revealSetting && settingPositions[settingRow] >= 0) {
                     const position = settingPositions[settingRow];
@@ -522,7 +526,8 @@ export function createCatalogComponent(
                 ...catalog.diagnostics.slice(0, 2).map((diagnostic) => theme.fg("warning", `! ${diagnostic.message}`)),
                 ...(catalog.diagnostics.length > 2 ? [theme.fg("warning", `! ${catalog.diagnostics.length - 2} more catalog diagnostics`)] : []),
             ];
-            if (editor) lines.push("", theme.fg("dim", "Ctrl+S Save defaults"));
+            if (editor) lines.push("", theme.fg("dim", mode === "list" && editor.setup
+                ? "F2 Set up missing models  ·  Ctrl+S Save defaults" : "Ctrl+S Save defaults"));
             if (messageLines.length) lines.push("", ...messageLines);
             return fit(lines);
         },
@@ -541,6 +546,7 @@ export function createCatalogComponent(
                 requestRender();
                 return;
             }
+            if (mode === "list" && editor?.setup && matchesKey(data, "f2")) { editor.setup(); return; }
             if (editor && matchesKey(data, "ctrl+s")) { save(); return; }
             if (mode !== "list" && (matchesKey(data, "tab") || matchesKey(data, "shift+tab"))) {
                 const tabs = ["detail", "prompt", "files"] as const;

@@ -7,13 +7,77 @@ import { readHarnessSetting, updateHarnessSetting } from "./shared-harness-setti
 export const NAVIGATOR_PANEL_WIDGET_KEY = "background-work-list";
 export const NAVIGATOR_ENTRY_TYPE = "pi-better-harness-navigator-panels";
 export const NAVIGATOR_STICKY_SETTING_ID = "navigator-sticky";
+
+export type NavigatorPointerHost = { requestRender?(): void; terminal?: { write?(data: string): void } };
+type PointerShape = "pointer" | "col-resize";
+const HOVER_WATCH = Symbol.for("pi-better-harness.navigator.hover-watch");
+type PointerHost = NavigatorPointerHost & {
+  handleViewportInput?(data: string): unknown;
+  [HOVER_WATCH]?: { leave(): void; shape: PointerShape; claimed: boolean; stop(): void };
+};
+
+// Fullscreen Pi sends a move only to its destination. Share one exit watch across
+// the plan, list and detail panel, including separately packaged copies.
+export function createNavigatorPointer(tui: NavigatorPointerHost, onExit?: () => void) {
+  const host = tui as PointerHost;
+  function write(shape?: PointerShape) {
+    // Ghostty before 1.4 ignores an empty OSC 22. Its mouse-tracking default is the arrow.
+    const name = shape === "col-resize" ? "ew-resize" : shape ?? (process.env.TERM_PROGRAM === "ghostty" ? "default" : "");
+    host.terminal?.write?.(`\x1b]22;${name}\x1b\\`);
+  }
+  function leave() {
+    update();
+    onExit?.();
+  }
+  function update(shape?: PointerShape) {
+    const current = host[HOVER_WATCH];
+    if (!shape) {
+      if (current?.leave === leave) {
+        current.stop();
+        write();
+      }
+      return;
+    }
+    if (current) {
+      current.claimed = true;
+      current.leave = leave;
+      if (current.shape !== shape) {
+        current.shape = shape;
+        write(shape);
+      }
+      return;
+    }
+    const dispatch = host.handleViewportInput;
+    const watch = {
+      leave, shape, claimed: true,
+      stop() {
+        if (dispatch && host.handleViewportInput === observe) host.handleViewportInput = dispatch;
+        delete host[HOVER_WATCH];
+      },
+    };
+    function observe(this: PointerHost, data: string): unknown {
+      if (data !== "\x1b[O" && !data.startsWith("\x1b[<35;")) return dispatch!.call(this, data);
+      const previous = watch.leave;
+      watch.claimed = false;
+      try { return dispatch!.call(this, data); }
+      finally {
+        if (!watch.claimed || watch.leave !== previous) previous();
+      }
+    }
+    host[HOVER_WATCH] = watch;
+    if (dispatch) host.handleViewportInput = observe;
+    write(shape);
+  }
+  return update;
+}
+
 type MouseEvent = { type: string; button: string; x: number; y: number; width: number; shift?: boolean; alt?: boolean; ctrl?: boolean };
 type PanelComponent = Component & { dispose?(): void; handleMouse?(event: MouseEvent): { handled: true; render: boolean } | undefined };
 export type NavigatorPanelLayout = { availableRows(): number };
 export type NavigatorPanelFactory = (tui: TUI, theme: Theme, layout: NavigatorPanelLayout) => PanelComponent;
 type Panel = { factory: NavigatorPanelFactory; component?: PanelComponent | undefined };
 type Preference = { version: 1; sticky: boolean };
-type Owner = { pi: ExtensionAPI; stop?: (() => void) | undefined };
+type Owner = { pi: ExtensionAPI; ui?: ExtensionContext["ui"]; stop?: (() => void) | undefined };
 type State = {
   panels: Map<string, Panel>;
   owners: Map<ExtensionAPI, Owner>;
@@ -29,6 +93,7 @@ type State = {
   anchor?: string | undefined;
   pendingAnchor: boolean;
   generation: number;
+  pointerPanel?: PanelComponent | undefined;
   ranges: Array<{ start: number; end: number; component: PanelComponent }>;
   control?: { id: string; label: string; values: string[]; get(): string; change(value: string, ctx: ExtensionContext): void } | undefined;
 };
@@ -57,6 +122,7 @@ function disposePanels(s: State): void {
     panel.component = undefined;
   }
   s.ranges = [];
+  s.pointerPanel = undefined;
 }
 function orderedPanels(s: State): Panel[] {
   const rank = (key: string) => key === "pi-better-goal" ? 0 : key === "pi-better-plan" ? 1 : 2;
@@ -96,7 +162,15 @@ function renderPanels(s: State, width: number): string[] {
 }
 function mouse(s: State, event: MouseEvent) {
   const range = s.ranges.find(range => event.y >= range.start && event.y < range.end);
-  return range?.component.handleMouse?.({ ...event, y: event.y - range.start });
+  const panel = event.type === "leave" ? undefined : range?.component;
+  const previous = s.pointerPanel;
+  let cleared = false;
+  if (event.type === "move" || event.type === "leave") {
+    if (previous && previous !== panel) cleared = previous.handleMouse?.({ ...event, type: "leave" })?.render === true;
+    s.pointerPanel = panel;
+  }
+  const result = range && panel?.handleMouse?.({ ...event, y: event.y - range.start });
+  return cleared ? { handled: true as const, render: true } : result;
 }
 function restoreAnchor(ctx: ExtensionContext): string | undefined {
   let anchor: string | undefined;
@@ -172,6 +246,7 @@ function mountHost(s: State): void {
   }, { placement: "aboveEditor" });
 }
 function changeSticky(value: string, ctx: ExtensionContext): void {
+  if (!isTui(ctx)) return;
   if (value !== "On" && value !== "Off") throw new Error("Sticky navigator expects On or Off.");
   const s = state();
   if (value === "Off" && !canScroll(s.pi)) {
@@ -189,10 +264,6 @@ function changeSticky(value: string, ctx: ExtensionContext): void {
 export function initializeNavigatorPanels(pi: ExtensionAPI): void {
   const s = state();
   if (s.owners.has(pi)) return;
-  s.pi = pi;
-  try { s.sticky = parsePreference(readHarnessSetting("navigator")).sticky; }
-  catch { s.sticky = true; }
-  if (!canScroll(pi)) s.sticky = true;
   if (canScroll(pi)) pi.registerEntryRenderer(NAVIGATOR_ENTRY_TYPE, (entry) => {
     const data = entry.data as { version?: number; anchor?: string } | undefined;
     if (data?.version !== 1 || !data.anchor) return undefined;
@@ -216,10 +287,18 @@ export function initializeNavigatorPanels(pi: ExtensionAPI): void {
   owner.stop = pi.events?.on?.("harness-settings:request", register);
   register();
   pi.on("session_start", (_event, ctx) => {
+    // Embedded subagents share this process but start their own print sessions.
+    if (!isTui(ctx)) return;
+    owner.ui = ctx.ui;
+    s.pi = pi;
+    try { s.sticky = parsePreference(readHarnessSetting("navigator")).sticky; }
+    catch { s.sticky = true; }
+    if (!canScroll(pi)) s.sticky = true;
     adoptContext(s, ctx);
     s.anchor = restoreAnchor(ctx);
   });
   pi.on("session_tree", (_event, ctx) => {
+    if (!isTui(ctx)) return;
     adoptContext(s, ctx);
     s.anchor = restoreAnchor(ctx);
     refreshNavigatorPanels(ctx);
@@ -227,7 +306,12 @@ export function initializeNavigatorPanels(pi: ExtensionAPI): void {
   pi.on("session_shutdown", () => {
     owner.stop?.();
     s.owners.delete(pi);
-    if (s.owners.size) return;
+    if (!owner.ui || owner.ui !== s.ui) return;
+    for (const peer of s.owners.values()) {
+      if (peer.ui !== s.ui) continue;
+      if (s.pi === pi) s.pi = peer.pi;
+      return;
+    }
     clearHost(s);
     s.panels.clear();
     s.anchor = undefined;
@@ -252,6 +336,7 @@ export function setNavigatorPanel(
   s.tui?.requestRender?.();
 }
 export function refreshNavigatorPanels(ctx?: ExtensionContext): void {
+  if (ctx && !isTui(ctx)) return;
   const s = state();
   if (ctx) adoptContext(s, ctx);
   mountHost(s);

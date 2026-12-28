@@ -1,6 +1,6 @@
 // Generated from packages/operation-coordinator/src/schema.ts. Do not edit directly.
 /**
- * Schema v5 for the durable operation coordinator.
+ * Base schema for the durable operation coordinator.
  *
  * The store refuses to open a database whose recorded version it does not
  * understand, and leaves the file untouched. An unreadable or newer database
@@ -17,6 +17,8 @@
 import { SCHEMA_VERSION } from "./types.ts";
 import { StoreError } from "./errors.ts";
 import { columnText, getRow, getRows, run, type StoreContext } from "./sqlite.ts";
+import { SUPERVISOR_DELIVERY_CLAIMS_DDL, SUPERVISOR_EVENT_DDL, SUPERVISOR_HANDOFF_CHANGES, SUPERVISOR_MEMORY_DDL, SUPERVISOR_RECIPIENT_INDEX, SUPERVISOR_RECIPIENT_REVISION_DDL, SUPERVISOR_REVIEW_DDL } from "./supervisor-review-schema.ts";
+import { SUPERVISOR_WORK_DDL } from "./supervisor-work.ts";
 
 // Enforce the handoff even for an older process still using its bundled store.
 // Unknown legacy scopes conservatively conflict with any managed root scope.
@@ -77,7 +79,7 @@ function needsAssignmentCleanup(row: "op" | "NEW"): string {
     return `(${row}.terminal_revision = 0 OR ${row}.terminal_outcome = 'lost' OR EXISTS (
         SELECT 1 FROM operation_evidence e WHERE e.operation_id = ${row}.operation_id
           AND e.terminal_revision = ${row}.terminal_revision AND e.kind = 'terminal-record'
-          AND e.summary LIKE '%groupCleanup=unproven%'))`;
+          AND (e.summary LIKE '%groupCleanup=unproven%' OR e.summary LIKE '%groupCleanup=taskkill%')))`;
 }
 
 const CLEANUP_FOR_ASSIGNMENT = `SELECT op.operation_id, op.supervision_host_id
@@ -340,6 +342,9 @@ const DDL: readonly string[] = [
     )`,
     RESULT_ADMISSION_FENCE,
     ...PENDING_CLEANUP_DDL,
+    ...SUPERVISOR_REVIEW_DDL,
+    ...SUPERVISOR_EVENT_DDL,
+    ...SUPERVISOR_WORK_DDL,
 ];
 
 const SCHEMA_VERSION_KEY = "schema_version";
@@ -355,7 +360,7 @@ function existingTables(ctx: StoreContext): string[] {
  * Create the schema on an empty database, or verify the recorded version.
  * Any mismatch refuses without modifying the file.
  */
-export function ensureSchema(ctx: StoreContext): void {
+export function ensureSchema(ctx: StoreContext, initialSchema = SCHEMA_VERSION): void {
     const tables = existingTables(ctx);
     const hasMeta = tables.includes("schema_meta");
     if (!hasMeta) {
@@ -368,7 +373,7 @@ export function ensureSchema(ctx: StoreContext): void {
         ctx.transaction(() => {
             for (const statement of [...DDL, ...EXPIRY_INDEXES]) ctx.db.exec(statement);
             if (process.platform === "win32") ctx.db.exec(WINDOWS_CLEANUP_PROOF_GUARD);
-            run(ctx, "INSERT INTO schema_meta (key, value) VALUES (?, ?)", SCHEMA_VERSION_KEY, String(SCHEMA_VERSION));
+            run(ctx, "INSERT INTO schema_meta (key, value) VALUES (?, ?)", SCHEMA_VERSION_KEY, String(initialSchema));
         });
         return;
     }
@@ -382,7 +387,7 @@ export function ensureSchema(ctx: StoreContext): void {
     }
     const raw = columnText(row, "value");
     const recorded = Number(raw);
-    if (!Number.isInteger(recorded) || recorded < 1) {
+    if (!Number.isSafeInteger(recorded) || recorded < 1 || String(recorded) !== raw) {
         throw new StoreError(
             "schema-version",
             `The database records schema version ${JSON.stringify(raw)}, which is not a usable version. Records are left in place.`,
@@ -414,12 +419,33 @@ export function ensureSchema(ctx: StoreContext): void {
                 ctx.db.exec(DDL.find((sql) => sql.startsWith("CREATE TABLE assignment_repairs"))!);
             }
             ensureAssignmentCleanupSchema(ctx);
+            for (const statement of SUPERVISOR_REVIEW_DDL) ctx.db.exec(statement);
+            for (const statement of SUPERVISOR_EVENT_DDL) ctx.db.exec(statement);
+            for (const statement of SUPERVISOR_WORK_DDL) ctx.db.exec(statement);
             run(ctx, "UPDATE schema_meta SET value = ? WHERE key = ?", String(SCHEMA_VERSION), SCHEMA_VERSION_KEY);
         });
         return;
     }
     ensureAdditiveSchema(ctx);
     ensureAssignmentCleanupSchema(ctx);
+    if (!tables.includes("supervisor_reviews")) {
+        ctx.transaction(() => { for (const statement of SUPERVISOR_REVIEW_DDL) ctx.db.exec(statement); });
+    } else {
+        ctx.db.exec(SUPERVISOR_RECIPIENT_INDEX);
+        if (!tables.includes("supervisor_delivery_claims")) ctx.db.exec(SUPERVISOR_DELIVERY_CLAIMS_DDL);
+        ctx.db.exec(SUPERVISOR_RECIPIENT_REVISION_DDL);
+    }
+    if (!tables.includes("supervisor_events")) {
+        ctx.transaction(() => { for (const statement of SUPERVISOR_EVENT_DDL) ctx.db.exec(statement); });
+    } else {
+        for (const statement of SUPERVISOR_MEMORY_DDL) ctx.db.exec(statement);
+        for (const [name, statement] of Object.entries(SUPERVISOR_HANDOFF_CHANGES)) {
+            if (!getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?", name)) ctx.db.exec(statement);
+        }
+    }
+    if (!tables.includes("supervisor_work")) {
+        ctx.transaction(() => { for (const statement of SUPERVISOR_WORK_DDL) ctx.db.exec(statement); });
+    }
 }
 
 function ensureAssignmentCleanupSchema(ctx: StoreContext): void {
@@ -428,17 +454,24 @@ function ensureAssignmentCleanupSchema(ctx: StoreContext): void {
     const hasPending = () => !!getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'assignment_cleanup_pending'");
     const needsWindowsGuard = () => process.platform === "win32" &&
         !getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'assignment_cleanup_windows_proof'");
-    if (hasPending() && !needsWindowsGuard()) return;
+    const needsTreeProof = () => !getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'assignment_cleanup_terminal' AND sql LIKE '%groupCleanup=taskkill%'");
+    if (hasPending() && !needsWindowsGuard() && !needsTreeProof()) return;
     ctx.transaction(() => {
         const createQueue = !hasPending();
         const installGuard = needsWindowsGuard();
-        if (!createQueue && !installGuard) return;
+        if (!createQueue && !installGuard && !needsTreeProof()) return;
         if (createQueue) {
             ctx.db.exec(ASSIGNMENT_ATTEMPTS_DDL);
             // Legacy writers leave the nullable provenance unset.
             if (!hasColumn()) ctx.db.exec(`ALTER TABLE operations ADD COLUMN ${ASSIGNMENT_ATTEMPT_COLUMN}`);
             ctx.db.exec(ASSIGNMENT_CLEANUP_INDEX);
             for (const statement of PENDING_CLEANUP_DDL) ctx.db.exec(statement);
+        } else if (needsTreeProof()) {
+            // Legacy taskkill receipts record a request, not verified tree exit.
+            for (const name of ["assignment_cleanup_enqueue", "assignment_cleanup_terminal"]) {
+                ctx.db.exec(`DROP TRIGGER IF EXISTS ${name}`);
+                ctx.db.exec(PENDING_CLEANUP_DDL.find(sql => sql.startsWith(`CREATE TRIGGER ${name} `))!);
+            }
         }
         if (installGuard) {
             ctx.db.exec(WINDOWS_CLEANUP_PROOF_GUARD);

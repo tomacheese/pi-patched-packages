@@ -23,9 +23,10 @@
  * they are read as recorded and never migrated or guessed at.
  */
 
-import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { createHash, randomBytes } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { LaunchRecipe, RunMeta } from "./registry.ts";
@@ -36,6 +37,16 @@ import type { LaunchRecipe, RunMeta } from "./registry.ts";
  * they never touch the machine's real `~/.pi/agent/subagents`.
  */
 const DURABLE_ROOT_ENV = "PI_SUBAGENT_DURABLE_DIR";
+
+/** Binds a foreground launch, including its asynchronous finalizer, to its private registry. */
+export const directStorage = new AsyncLocalStorage<string>();
+export const sharedSubagentStorage = new AsyncLocalStorage<string>();
+
+/** Checkouts stay outside the agent directory, which remains sandbox-denied. */
+export function sharedTaskWorkspaceRoot(root: string): string {
+    const namespace = createHash("sha256").update(root).digest("hex");
+    return join(realpathSync(tmpdir()), `pi-embedded-subagent-workspaces-${namespace}`);
+}
 
 const ARCHIVE_VERSION = 1;
 /**
@@ -53,7 +64,7 @@ const ARCHIVE_META_KEYS = [
     "lifecycleClassification", "cwd", "promptPreview", "logPath", "sessionId",
     "rootRunId", "resumedFrom", "recipe", "sandbox", "taskRuntime", "callback",
     "batchId", "batchName", "model", "effort", "spawnPid", "spawnPidStartTime",
-    "dismissedAt",
+    "dismissedAt", "purpose", "supervision",
     // A parked attempt's disposition and operation binding outlive the volatile
     // run directory: the resume path and cleanup protection read this record.
     "park", "operations", "assignment", "pidStartTime",
@@ -74,6 +85,10 @@ function isSafeRunId(id: unknown): id is string {
  * agent directory (and every test) sees the same value the launcher used.
  */
 export function durableSubagentRoot(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
+    const direct = directStorage.getStore();
+    if (direct) return join(direct, "state");
+    const shared = sharedSubagentStorage.getStore();
+    if (shared) return join(shared, "durable");
     const override = env[DURABLE_ROOT_ENV]?.trim();
     if (override) {
         if (!isAbsolute(override)) throw new Error(`${DURABLE_ROOT_ENV} must be an absolute path.`);

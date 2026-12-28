@@ -187,11 +187,35 @@ try {
 }
 `;
 
+/** The helper runs fixed JavaScript inside confinement. Only the host selects its runtime. */
+function applicationRunnerExecutable(): string {
+    const host = canonicalizePath(process.execPath);
+    if (!process.versions.bun) return host;
+
+    // A compiled Bun host interprets --eval as Pi input. Use a Node installation
+    // selected by the operator or a system prefix, independently of the task's PATH.
+    const configured = process.env.PI_BETTER_SANDBOX_NODE;
+    const candidates = configured ? [configured] : ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node", "/bin/node"];
+    const hostFile = statSync(host, { bigint: true, throwIfNoEntry: false });
+    for (const candidate of candidates) {
+        if (!isAbsolute(candidate)) continue;
+        try {
+            const path = realpathSync.native(candidate);
+            const file = statSync(path, { bigint: true });
+            if (!file.isFile() || (hostFile && file.dev === hostFile.dev && file.ino === hostFile.ino)) continue;
+            accessSync(path, constants.X_OK);
+            return path;
+        } catch { /* This installation may be absent or inaccessible. */ }
+    }
+    throw new Error("Direct application execution under standalone Pi requires Node.js with process.execve (22.15+ or 24+). " +
+        "Set PI_BETTER_SANDBOX_NODE to the absolute path of your Node.js executable.");
+}
+
 /** Fixed post-boundary launcher for literal argv, without env assignment or shell fallback. */
 export function directApplicationTarget(
     executable: string, args: readonly string[], env: NodeJS.ProcessEnv, shell: boolean,
 ): SandboxTarget {
-    return { execPath: canonicalizePath(process.execPath), execArgs: ["--eval", APPLICATION_RUNNER,
+    return { execPath: applicationRunnerExecutable(), execArgs: ["--eval", APPLICATION_RUNNER,
         JSON.stringify({ executable, args, env, shell, shellNames: SHELL_EXECUTABLE_NAMES })] };
 }
 
@@ -218,7 +242,7 @@ export type SandboxRequest = {
      * What this caller's operator can actually do about a missing backend,
      * appended when an explicit request has to be refused. Surfaces differ: a
      * subagent tool takes `sandbox:false`, a foreground session takes
-     * `/sandbox off`, so the remedy cannot be stated here.
+     * `/harness-settings sandbox off`, so the remedy cannot be stated here.
      */
     remedy?: string;
 };
@@ -328,6 +352,8 @@ const BROAD_CREDENTIAL_LOCATIONS = [
     ".codex/auth.json", ".cargo/credentials.toml", ".cargo/credentials", ".pgpass", ".config/rclone",
 ] as const;
 
+export const STORED_CREDENTIAL_LOCATIONS = [...CREDENTIAL_LOCATIONS, ...BROAD_CREDENTIAL_LOCATIONS] as const;
+
 /**
  * Code that runs later: shell startup files, agent/harness configuration and
  * login agents. The broad-write profile keeps them readable (skills and
@@ -406,8 +432,9 @@ function compatibilityPaths(policy: SandboxWritePolicy, seams: SandboxSeams): st
 }
 
 /** Only known on-disk credentials: keychains, services and inherited env tokens are out of scope. */
-export function credentialFilePaths(home: string, seams: SandboxSeams = {}): string[] {
-    const paths = CREDENTIAL_LOCATIONS.map((name) => join(home, name));
+export function credentialFilePaths(home: string, seams: SandboxSeams = {}, { includeBroadStores = false } = {}): string[] {
+    const locations = includeBroadStores ? STORED_CREDENTIAL_LOCATIONS : CREDENTIAL_LOCATIONS;
+    const paths = locations.map((name) => join(home, name));
     const configuredAgentDir = process.env.PI_CODING_AGENT_DIR;
     if (configuredAgentDir) paths.push(join(configuredAgentDir.startsWith("~/")
         ? join(home, configuredAgentDir.slice(2)) : configuredAgentDir, "auth.json"));
@@ -571,7 +598,7 @@ function broadCredentialPaths(home: string, seams: SandboxSeams): string[] {
     const configuredAgentDir = process.env.PI_CODING_AGENT_DIR;
     return [...new Set([
         ...credentialFilePaths(home, seams),
-        ...[...CREDENTIAL_LOCATIONS, ...BROAD_CREDENTIAL_LOCATIONS].flatMap((name) => lexicalAndCanonical(home, name, seams)),
+        ...STORED_CREDENTIAL_LOCATIONS.flatMap((name) => lexicalAndCanonical(home, name, seams)),
         ...(configuredAgentDir ? [resolve(expandHome(configuredAgentDir, home), "auth.json"),
             ...symlinkHops(resolve(expandHome(configuredAgentDir, home), "auth.json"))] : []),
     ])].sort();
@@ -673,6 +700,8 @@ function isCredential(path: string, policy: CompiledSandboxWritePolicy): boolean
 }
 
 function runtimeRoots(seams: SandboxSeams): string[] {
+    // Windows resolves Unix root-relative names against the current drive.
+    if (currentPlatform(seams) === "win32") return [];
     return [...new Set(READ_RUNTIME_ROOTS.map((path) => canonicalizePath(path, seams)))];
 }
 
@@ -1739,8 +1768,7 @@ export function maybeBuildSandboxCommand(
 
 /**
  * Return the selected backend's executable and ordered argv wrapper around the
- * target. The fallback preserves the pre-existing direct-call result for callers
- * that bypass the request-policy helper above.
+ * target. Windows requires a Windows backend, including for legacy policies.
  */
 export function buildSandboxCommand(
     args: SandboxCommandArgs,
@@ -1750,7 +1778,7 @@ export function buildSandboxCommand(
         throw new Error("Sandbox commands permission is off; enable commands before launching a sandboxed process (including bootstrap).");
     }
     const backend = selectedSandboxBackend(seams);
-    if (!backend && args.policy.permissions) {
+    if (!backend && (args.policy.permissions || currentPlatform(seams) === "win32")) {
         throw new Error(`Cannot enforce sandbox permissions: ${sandboxUnavailableMessage(seams)}`);
     }
     return (backend ?? macOSSandboxBackend).buildCommand(args, seams);

@@ -3,7 +3,7 @@ import { truncateToWidth as piTruncateToWidth, visibleWidth as piVisibleWidth } 
 import { readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.ts";
 import type { Component } from "@earendil-works/pi-tui";
 import { createRenderScheduler, type RenderScheduler } from "./shared-render-scheduler.ts";
-import { setNavigatorPanel, type NavigatorPanelLayout } from "./shared-navigator-panels.ts";
+import { createNavigatorPointer, setNavigatorPanel, type NavigatorPanelLayout, type NavigatorPointerHost } from "./shared-navigator-panels.ts";
 
 export default function navigatorExtension(): void {
   // Internal shared package. Pi may scan its symlink in the extension directory
@@ -31,7 +31,11 @@ export type BackgroundWorkRow = {
   /** Stable worker conversation identity, independent of execution attempts. */
   agentId?: string;
   parentAgentId?: string;
+  branchId?: string | null;
   readOnly?: boolean;
+  /** An explicit Enter can open a provider view instead of the generic detail. */
+  enterAction?: string;
+  closeAction?: string;
   treeDepth?: number;
   lastChild?: boolean;
 
@@ -62,7 +66,7 @@ export type BackgroundWorkDetail = {
   subtitle?: string;
   metadata: Array<{ label: string; value: string }>;
   foldedSections?: Array<{ id: string; label: string; text: string; collapsedText?: string; expandedByDefault?: boolean }>;
-  evidence: { label: string; text: string };
+  evidence: { label: string; text: string; format?: "diagnostic" };
   transcript?: Array<
     | { type: "assistant"; content: Array<{ type: string; text?: string; thinking?: string }>; streaming: boolean }
     | { type: "tool"; id?: string; name: string; args?: unknown; result?: unknown; isError: boolean; state: "running" | "completed" }
@@ -78,6 +82,34 @@ export type BackgroundWorkCloseOutcome = {
   status?: string;
 };
 
+export type NavigatorScope = {
+  workspace: string;
+  sessionId?: string;
+  includesBranch(id: string): boolean;
+};
+
+type VisibleScope = NavigatorScope & {
+  // Older bundled providers share the Navigator state in this process.
+  manager?: ExtensionContext["sessionManager"];
+  sessionMatches?(): boolean;
+  setMounted?(mounted: boolean): void;
+  currentOrDefer?(resume: () => void): boolean;
+  dispose?(): void;
+};
+
+export type NavigatorChange = {
+  workspace: string;
+  sessionId?: string;
+  branchId?: string | null;
+  /** A list snapshot may cover several of the recipient's branches. */
+  branchIds?: readonly string[];
+  revision: string | number;
+  id?: string;
+  view?: "list" | "detail";
+};
+
+type NavigatorNotify = (change?: NavigatorChange) => void;
+
 export type BackgroundWorkProvider = {
   id: string;
   label: string;
@@ -87,14 +119,15 @@ export type BackgroundWorkProvider = {
   parentRow?(now: number): BackgroundWorkRow | null;
   listRows(now: number): BackgroundWorkRow[];
   prepareDetail?(id: string, options?: {logTailLines?: number}): void;
+  observeDetail?(id: string, changed: NavigatorNotify, scope: NavigatorScope): (() => void) | undefined;
   detail(id: string, now: number, options?: { logTailLines?: number }): BackgroundWorkDetail | null;
   armCloseLabel(row: BackgroundWorkRow): string;
   close(id: string): BackgroundWorkCloseOutcome;
-  /** Return true when this detail handled the key. The navigator refreshes the sheet. */
+  /** Return true when handled. "enter" and "o" transfer focus out of the navigator. */
   handleDetailInput?(id: string, data: string): boolean;
   /** An explicit navigator interaction may attach a deferred work subscription. */
   onOpen?(): void;
-  onVisibleChanged?(notify: () => void): () => void;
+  onVisibleChanged?(notify: NavigatorNotify, scope: NavigatorScope): () => void;
 };
 
 /** UI time is independent of worker time; repeated refreshes never renew it. */
@@ -110,7 +143,7 @@ export function createTerminalRowRetention(retentionMs = 30_000) {
       for (const id of dismissed) if (!present.has(id)) dismissed.delete(id);
       for (const row of rows) {
         if (dismissed.has(row.id)) continue;
-        const terminal = ["completed", "succeeded", "failed", "cancelled", "killed", "lost", "timed_out"].includes(row.status);
+        const terminal = ["completed", "succeeded", "failed", "cancelled", "killed", "lost", "timed_out", "closed"].includes(row.status);
         if (!terminal) { held.delete(row.id); result.push(row); continue; }
         let entry = held.get(row.id);
         if (!entry) { entry = {row, until: now + retentionMs}; held.set(row.id, entry); }
@@ -167,6 +200,10 @@ type NavigatorState = {
   observationScope?: string;
   registrationTokens?: Map<string, symbol>;
   unsubscribers: Map<string, () => void>;
+  visibleScope?: VisibleScope;
+  providerRows?: Map<string, { rows: BackgroundWorkRow[]; showSection: boolean; parent: BackgroundWorkRow | null }>;
+  pendingChanges?: { lists: Set<string>; detail?: () => boolean };
+  scopedRenderPending?: boolean;
   uiCtx?: ExtensionContext;
   uiOwner?: symbol;
   deps?: HostDeps;
@@ -176,9 +213,10 @@ type NavigatorState = {
   mainListRows?: InternalRow[];
   mainListWidgetInstalled?: boolean;
   mainListRequestRender?: () => void;
+  toolStyle?: { ui: ExtensionContext["ui"]; enabled(): boolean; select(compact: boolean): void };
   mainListSelectedId?: string;
   mainListFocused?: boolean;
-  mainListCloseArm?: { id: string; armedAt: number };
+  mainListCloseArm?: CloseArm;
   mainListCloseArmTimer?: ReturnType<typeof setTimeout>;
   mainListDeadlineScheduler?: RenderScheduler;
   editorComponent?: Component;
@@ -194,7 +232,13 @@ type NavigatorState = {
   detailOverlayRows?: number;
   dispose?: () => void;
   /** The mounted detail overlay, reused instead of stacking a second one. */
-  overlay?: { showDetail(navigatorId: string): void; refreshDetail(): void; focus(): void };
+  overlay?: {
+    showDetail(navigatorId: string): void;
+    refreshDetail(): void;
+    refreshCloseHint?(rows: InternalRow[]): void;
+    notify(providerId: string, change: NavigatorChange): void;
+    focus(): void;
+  };
 };
 
 const GLOBAL_KEY = Symbol.for("pi-better-harness.navigator.state");
@@ -226,20 +270,9 @@ export function registerBackgroundWorkProvider(provider: BackgroundWorkProvider)
   const s = state();
   const token = Symbol(provider.id);
   (s.registrationTokens ??= new Map()).set(provider.id, token);
-  const previousUnsub = s.unsubscribers.get(provider.id);
-  if (previousUnsub) {
-    try { previousUnsub(); } catch { /* ignore */ }
-  }
+  unsubscribeProvider(s, provider.id);
   s.providers.set(provider.id, provider);
-  if (typeof provider.onVisibleChanged === "function") {
-    try {
-      s.unsubscribers.set(provider.id, provider.onVisibleChanged(() => refreshBackgroundWorkNavigator()));
-    } catch {
-      s.unsubscribers.delete(provider.id);
-    }
-  } else {
-    s.unsubscribers.delete(provider.id);
-  }
+  subscribeProvider(s, provider);
   refreshBackgroundWorkNavigator();
   // A stale factory must not unregister its replacement from another cached module.
   return () => {
@@ -249,14 +282,345 @@ export function registerBackgroundWorkProvider(provider: BackgroundWorkProvider)
 
 export function unregisterBackgroundWorkProvider(id: string): void {
   const s = state();
-  const unsub = s.unsubscribers.get(id);
-  if (unsub) {
-    try { unsub(); } catch { /* ignore */ }
-  }
-  s.unsubscribers.delete(id);
+  unsubscribeProvider(s, id);
   s.providers.delete(id);
   s.registrationTokens?.delete(id);
   refreshBackgroundWorkNavigator();
+}
+
+function unsubscribeProvider(s: NavigatorState, id: string): void {
+  const stop = s.unsubscribers.get(id);
+  s.unsubscribers.delete(id);
+  s.providerRows?.delete(id);
+  s.pendingChanges?.lists.delete(id);
+  try { stop?.(); } catch { /* ignore */ }
+}
+
+function routeChange(scope: VisibleScope, change: NavigatorChange, apply: () => void): void {
+  if (scope.sessionMatches?.() === false || scope.workspace !== change.workspace
+      || change.sessionId !== undefined && scope.sessionId !== change.sessionId) return;
+  if (!change.branchId && !change.branchIds) { apply(); return; }
+  const match = () => {
+    if ((!change.branchId || scope.includesBranch(change.branchId))
+        && (!change.branchIds || change.branchIds.some(id => scope.includesBranch(id)))) apply();
+  };
+  if (scope.currentOrDefer?.(match) !== false) match();
+}
+
+function pendingChanges(s: NavigatorState) {
+  if (s.pendingChanges) return s.pendingChanges;
+  const batch: NonNullable<NavigatorState["pendingChanges"]> = { lists: new Set() };
+  s.pendingChanges = batch;
+  function flush() {
+    if (s.pendingChanges !== batch) return;
+    if (s.visibleScope?.currentOrDefer?.(flush) === false) return;
+    s.pendingChanges = undefined;
+    try {
+      const listChanged = batch.lists.size > 0 && refreshMainListWidget(batch.lists, false);
+      if (!batch.detail?.() && listChanged) requestScopedRender(s.mainListRequestRender);
+    } catch { /* the next explicit refresh can rebuild a failed presentation */ }
+  }
+  queueMicrotask(flush);
+  return batch;
+}
+
+function requestScopedRender(request?: () => void): void {
+  const s = state();
+  if (!request || s.scopedRenderPending) return;
+  s.scopedRenderPending = true;
+  request();
+}
+
+function subscribeProvider(s: NavigatorState, provider: BackgroundWorkProvider): void {
+  const scope = s.visibleScope;
+  if (!scope || !provider.onVisibleChanged) return;
+  let active = true;
+  let registering = true;
+  let listRevision: NavigatorChange["revision"] | undefined;
+  try {
+    const stop = provider.onVisibleChanged(change => {
+      if (!active || registering || s.visibleScope !== scope) return;
+      if (!change) { refreshBackgroundWorkNavigator(); return; }
+      if (!s.overlay && (change.view === "detail" || listRevision === change.revision)) return;
+      routeChange(scope, change, () => {
+        if (!active || s.visibleScope !== scope) return;
+        if (change.view !== "detail" && listRevision !== change.revision) {
+          listRevision = change.revision;
+          pendingChanges(s).lists.add(provider.id);
+        }
+        if (change.view !== "list") s.overlay?.notify(provider.id, change);
+      });
+    }, scope);
+    s.unsubscribers.set(provider.id, () => { active = false; stop(); });
+  } catch { active = false; }
+  finally { registering = false; }
+}
+
+function resetVisibleScope(s: NavigatorState): void {
+  s.visibleScope?.dispose?.();
+  s.visibleScope = undefined;
+  s.pendingChanges = undefined;
+  s.scopedRenderPending = false;
+  try { s.dispose?.(); } catch { /* ignore */ }
+  for (const id of s.unsubscribers.keys()) unsubscribeProvider(s, id);
+  s.providerRows?.clear();
+}
+
+type SessionMutation = { name: string; before?: string | null; result: unknown; succeeded: boolean };
+
+function observeSessionMutations(manager: ExtensionContext["sessionManager"], observe: (mutation: SessionMutation) => void) {
+  if (typeof manager?.getLeafEntry !== "function" || typeof manager.getLeafId !== "function" || typeof manager.getBranch !== "function") return;
+  const required = ["appendMessage", "appendCustomEntry", "branch", "resetLeaf", "branchWithSummary", "newSession", "setSessionFile"];
+  // Discover public append variants on the concrete manager. Read-only facades
+  // lack the mutation surface and retain their existing ancestry checks.
+  const methods = new Map<string, PropertyDescriptor>();
+  try {
+    for (let source = manager; source && source !== Object.prototype; source = Object.getPrototypeOf(source)) {
+      for (const name of Object.getOwnPropertyNames(source)) {
+        if ((/^append[A-Z]/.test(name) || required.includes(name) || name === "createBranchedSession") && !methods.has(name)) {
+          methods.set(name, Object.getOwnPropertyDescriptor(source, name)!);
+        }
+      }
+    }
+  } catch { return; }
+  if (!required.every(name => methods.has(name))) return;
+  const installed: Array<{ name: string; previous?: PropertyDescriptor; wrapper: (...args: unknown[]) => unknown }> = [];
+  let active = true;
+  let broken = false;
+  let depth = 0;
+  function dispose() {
+    active = false;
+    for (const { name, previous, wrapper } of installed) {
+      try {
+        if (Object.getOwnPropertyDescriptor(manager, name)?.value !== wrapper) continue;
+        if (previous) Object.defineProperty(manager, name, previous);
+        else Reflect.deleteProperty(manager, name);
+      } catch { /* A later owner may have made the property immutable. */ }
+    }
+  }
+  try {
+    for (const [name, descriptor] of methods) {
+      const previous = Object.getOwnPropertyDescriptor(manager, name);
+      if (typeof descriptor.value !== "function" || !descriptor.writable || (previous ? !previous.configurable : !Object.isExtensible(manager))) {
+        dispose();
+        return;
+      }
+      const original = descriptor.value;
+      const wrapper = function (this: unknown, ...args: unknown[]) {
+        if (!active || this !== manager) return Reflect.apply(original, this, args);
+        let before: string | null | undefined;
+        try { before = manager.getLeafId(); } catch { broken = true; }
+        let succeeded = false;
+        let result: unknown;
+        depth++;
+        try {
+          result = Reflect.apply(original, this, args);
+          succeeded = true;
+          return result;
+        } finally {
+          depth--;
+          if (active && !broken) {
+            try { observe({ name, before, result, succeeded }); } catch { broken = true; }
+          }
+        }
+      };
+      Object.defineProperty(manager, name, { configurable: true, writable: true, enumerable: previous?.enumerable ?? false, value: wrapper });
+      installed.push({ name, previous, wrapper });
+    }
+  } catch { dispose(); return; }
+  return {
+    mutating: () => depth > 0,
+    intact() {
+      try { return !broken && installed.every(({ name, wrapper }) => Object.getOwnPropertyDescriptor(manager, name)?.value === wrapper); }
+      catch { return false; }
+    },
+    dispose,
+  };
+}
+
+function bindVisibleScope(s: NavigatorState, ctx: ExtensionContext): void {
+  const manager = ctx.sessionManager;
+  const sessionId = manager?.getSessionId?.();
+  const sessionMatches = () => manager?.getSessionId?.() === sessionId;
+  const getLeaf = () => manager?.getLeafId?.();
+  let leaf = getLeaf() ?? null;
+  let indexedLeaf = leaf;
+  const readBranch = () => new Map(manager?.getBranch?.().map(entry => [entry.id, entry.parentId ?? null]));
+  let parents = readBranch();
+  let work: { target: string | null; cursor: string | null; suffix: string[]; phase: "walk" | "trim" | "append" } | undefined;
+  let scheduled: ReturnType<typeof setImmediate> | undefined;
+  const deferred = new Set<() => void>();
+  let overflowed = false;
+  const indexedManager = typeof manager?.getEntry === "function";
+  let verified = leaf === null || parents.has(leaf);
+  let disposed = false;
+  let mounted = false;
+  let resumeQueued = false;
+  let observation: ReturnType<typeof observeSessionMutations>;
+  function observeMutation({ name, before, result, succeeded }: SessionMutation) {
+    if (!sessionMatches()) { verified = false; return; }
+    if (!succeeded) {
+      if (getLeaf() !== before) verified = false;
+    } else if (!name.startsWith("append")) {
+      const next = getLeaf() ?? null;
+      if (next !== indexedLeaf || !verified || name === "setSessionFile" || name === "newSession") {
+        leaf = indexedLeaf = next;
+        parents = leaf === null ? new Map() : readBranch();
+        verified = leaf === null || parents.has(leaf);
+        s.pendingChanges = undefined;
+        s.providerRows?.clear();
+        s.terminalRows?.clear();
+        try { s.dispose?.(); } catch { /* The scope is already invalidated. */ }
+      }
+    } else {
+      const entry = manager.getLeafEntry();
+      if (entry?.id !== indexedLeaf) {
+        const returnedId = typeof result === "string" ? result : (result as { id?: unknown } | undefined)?.id;
+        if (verified && entry && entry.parentId === indexedLeaf && (returnedId === undefined || returnedId === entry.id)) {
+          parents.set(entry.id, entry.parentId);
+          leaf = indexedLeaf = entry.id;
+        } else if (entry || indexedLeaf !== null) verified = false;
+      }
+    }
+    if (verified && !resumeQueued && (deferred.size || overflowed)) {
+      resumeQueued = true;
+      queueMicrotask(() => {
+        resumeQueued = false;
+        if (!disposed && isCurrent()) resumeDeferred();
+      });
+    }
+  }
+
+  function isCurrent() {
+    if (observation) {
+      if (observation.mutating()) return false;
+      try {
+        if (getLeaf() !== indexedLeaf || !sessionMatches() || !observation.intact()) verified = false;
+      } catch { verified = false; }
+      return verified;
+    }
+    if (!sessionMatches()) return false;
+    const next = getLeaf() ?? null;
+    if (!mounted && indexedManager && (work || next !== indexedLeaf)) {
+      // The first candidate after a hidden gap needs a fresh scope. Hidden
+      // appends themselves do no work and never schedule a catch-up walk.
+      parents = next === null ? new Map() : readBranch();
+      leaf = indexedLeaf = next;
+      work = undefined;
+    }
+    if (!indexedManager && next !== indexedLeaf) {
+      // Without a parent link, only the new leaf is proven until an explicit resync.
+      const entry = manager?.getLeafEntry?.();
+      if (!entry || entry.id !== next || entry.parentId !== indexedLeaf) parents.clear();
+      if (next !== null) parents.set(next, entry?.parentId ?? null);
+      leaf = indexedLeaf = next;
+    }
+    return !work && next === indexedLeaf;
+  }
+
+  function advance() {
+    const next = getLeaf() ?? null;
+    if (!work && next === indexedLeaf) return;
+    const update = work ??= { target: next, cursor: next, suffix: [], phase: "walk" };
+    // Index a stable target in slices. A sibling transition also discards the
+    // old suffix before any deferred notice can use the new membership.
+    for (let budget = 8; budget > 0;) {
+      if (update.phase === "walk") {
+        if (!update.cursor || parents.has(update.cursor)) { update.phase = "trim"; continue; }
+        const entry = manager.getEntry(update.cursor);
+        if (!entry) { update.cursor = null; update.phase = "trim"; continue; }
+        update.suffix.push(update.cursor);
+        update.cursor = entry.parentId;
+      } else if (update.phase === "trim") {
+        if (!leaf || leaf === update.cursor) { update.phase = "append"; continue; }
+        const old = leaf;
+        leaf = parents.get(old) ?? null;
+        parents.delete(old);
+      } else {
+        const id = update.suffix.pop();
+        if (!id) { indexedLeaf = update.target; work = undefined; return; }
+        parents.set(id, leaf);
+        leaf = id;
+      }
+      budget--;
+    }
+  }
+
+  function resumeDeferred() {
+    const callbacks = [...deferred];
+    deferred.clear();
+    const resync = overflowed;
+    overflowed = false;
+    if (resync) refreshBackgroundWorkNavigator(ctx);
+    else for (const callback of callbacks) {
+      try { callback(); } catch { /* One provider cannot block other scoped refreshes. */ }
+    }
+  }
+
+  function schedule() {
+    scheduled = setImmediate(() => {
+      scheduled = undefined;
+      if (!sessionMatches()) return;
+      advance();
+      if (!isCurrent()) { schedule(); return; }
+      resumeDeferred();
+    });
+    scheduled.unref();
+  }
+
+  s.visibleScope = {
+    workspace: ctx.cwd, sessionId, manager, sessionMatches,
+    includesBranch: id => isCurrent() && parents.has(id),
+    currentOrDefer(resume) {
+      if (isCurrent()) return true;
+      if (!mounted) return !sessionMatches();
+      if (!observation && !scheduled) {
+        // Read-only hosts may update their unscoped status before rebinding.
+        if (!sessionMatches()) return true;
+        advance();
+        if (isCurrent()) return true;
+        schedule();
+      }
+      if (deferred.size < 256) deferred.add(resume);
+      else overflowed = true;
+      return false;
+    },
+    setMounted(next) {
+      if (disposed || mounted === next) return;
+      if (next) {
+        if (!isCurrent()) return;
+        verified = indexedLeaf === null || parents.has(indexedLeaf);
+        mounted = true;
+        observation = observeSessionMutations(manager, observeMutation);
+      } else {
+        mounted = false;
+        observation?.dispose();
+        observation = undefined;
+        if (scheduled) clearImmediate(scheduled);
+        scheduled = undefined;
+        if (deferred.size || overflowed) resumeDeferred();
+      }
+    },
+    dispose() {
+      disposed = true;
+      observation?.dispose();
+      if (scheduled) clearImmediate(scheduled);
+      deferred.clear();
+    },
+  };
+  // Subscribe first, then take the latest local snapshot, including any commits during registration.
+  for (const provider of s.providers.values()) subscribeProvider(s, provider);
+}
+
+export function refreshNavigatorScope(ctx: ExtensionContext): void {
+  const s = state();
+  if (!isNavigatorUiAvailable(ctx) || s.uiCtx?.ui !== ctx.ui) return;
+  resetVisibleScope(s);
+  s.terminalRows?.clear();
+  s.uiCtx = ctx;
+  s.observationScope = JSON.stringify([ctx.cwd, ctx.sessionManager?.getSessionId?.()]);
+  bindVisibleScope(s, ctx);
+  refreshMainListWidget();
 }
 
 export function isNavigatorUiAvailable(ctx: ExtensionContext | undefined): boolean {
@@ -281,11 +645,34 @@ export function applyCloseConfirmFooter(ui: { setStatus(key: string, value: stri
   return hint ?? null;
 }
 
+export function registerNavigatorToolStyle(ctx: ExtensionContext, style: { enabled(): boolean; select(compact: boolean): void }) {
+  const s = state();
+  const control = { ...style, ui: ctx.ui };
+  s.toolStyle = control;
+  if (s.uiCtx?.ui === ctx.ui) refreshMainListWidget();
+  return {
+    refresh() { if (activeToolStyle() === control) s.mainListRequestRender?.(); },
+    dispose() {
+      if (s.toolStyle !== control) return;
+      s.toolStyle = undefined;
+      if (s.uiCtx?.ui === ctx.ui) refreshMainListWidget();
+    },
+  };
+}
+
+function activeToolStyle() {
+  const { toolStyle, uiCtx } = state();
+  return toolStyle && toolStyle.ui === uiCtx?.ui ? toolStyle : undefined;
+}
+
 export function ensureBackgroundWorkNavigator(ctx: ExtensionContext, deps: HostDeps, owner?: symbol): void {
   if (!isNavigatorUiAvailable(ctx)) return;
   const s = state();
   if (s.view === undefined) { try { loadNavigatorView(); } catch { s.view = "flatten"; } }
   const scope = JSON.stringify([ctx.cwd, ctx.sessionManager?.getSessionId?.()]);
+  const scopeChanged = !s.visibleScope || s.observationScope !== scope || s.uiCtx?.ui !== ctx.ui
+    || s.visibleScope.manager !== ctx.sessionManager;
+  if (scopeChanged) resetVisibleScope(s);
   if (s.observationScope !== scope) { s.terminalRows?.clear(); s.launchFailures?.clear(); }
   s.observationScope = scope;
   s.uiCtx = ctx;
@@ -301,9 +688,9 @@ export function ensureBackgroundWorkNavigator(ctx: ExtensionContext, deps: HostD
   s.mainListDeadlineScheduler?.dispose();
   s.mainListDeadlineScheduler = createRenderScheduler(() => refreshMainListWidget());
   installNavigatorEditor(ctx.ui as any, deps);
+  if (scopeChanged) bindVisibleScope(s, ctx);
   s.lastHint = undefined;
   refreshBackgroundWorkNavigator(ctx);
-  refreshMainListWidget();
 }
 
 export function disposeBackgroundWorkNavigator(ctx?: ExtensionContext, owner?: symbol): void {
@@ -319,7 +706,7 @@ export function disposeBackgroundWorkNavigator(ctx?: ExtensionContext, owner?: s
     // Unowned navigators stay releasable by a live, matching UI context.
     if (!isNavigatorUiAvailable(ctx) || (s.uiCtx && ctx.ui !== s.uiCtx.ui)) return;
   }
-  try { s.dispose?.(); } catch { /* ignore */ }
+  resetVisibleScope(s);
   s.dispose = undefined;
   s.overlay = undefined;
   stopMainListWidget();
@@ -378,13 +765,14 @@ function clearMainListCloseArm(): void {
   s.mainListCloseArm = undefined;
 }
 
-function refreshMainListWidget(): void {
+function refreshMainListWidget(invalidated?: ReadonlySet<string>, request = true): boolean {
   const s = state();
   const ctx = s.uiCtx;
   const deps = s.deps;
-  if (!ctx || !deps || !isNavigatorUiAvailable(ctx)) return;
+  if (!ctx || !deps || !isNavigatorUiAvailable(ctx)) return false;
+  if (s.visibleScope?.currentOrDefer?.(() => refreshMainListWidget(invalidated)) === false) return false;
   const now = Date.now();
-  const rows = listRows(now);
+  const rows = listRows(now, invalidated);
   s.mainListRows = rows;
   s.mainListDeadlineScheduler?.cancel();
   const nextExpiry = rows.reduce<number | undefined>((next, row) => {
@@ -396,10 +784,13 @@ function refreshMainListWidget(): void {
     s.mainListDeadlineScheduler?.schedule(Math.min(MAIN_LIST_REFRESH_MS, nextExpiry === undefined ? Infinity : nextExpiry - now));
   }
   syncMainListSelection(rows);
-  const nextSignature = rows.length ? mainListSignature(rows, {
+  refreshBackgroundCloseHint(s.mainListCloseArm, rows);
+  s.overlay?.refreshCloseHint?.(rows);
+  const showList = rows.length > 0 || activeToolStyle() !== undefined;
+  const nextSignature = showList ? mainListSignature(rows, {
     selectedId: s.mainListFocused ? s.mainListSelectedId : undefined,
     focused: s.mainListFocused === true,
-    closeHint: closeHintFor(rows.find((row) => row.navigatorId === s.mainListCloseArm?.id)),
+    closeHint: rows.some(row => row.navigatorId === s.mainListCloseArm?.id) ? s.mainListCloseArm?.hint : undefined,
   }) : undefined;
   const changed = nextSignature !== s.lastMainListSignature;
   s.lastMainListSignature = nextSignature;
@@ -407,13 +798,16 @@ function refreshMainListWidget(): void {
     selectedId: s.mainListFocused ? s.mainListSelectedId : undefined,
     focused: s.mainListFocused === true,
   })] : undefined;
-  if (!rows.length) {
-    if (!s.mainListWidgetInstalled) return;
-    try { setNavigatorPanel(ctx, MAIN_LIST_WIDGET_KEY, undefined); } catch { /* ignore */ }
+  if (!showList) {
+    if (s.mainListWidgetInstalled) {
+      try { setNavigatorPanel(ctx, MAIN_LIST_WIDGET_KEY, undefined); } catch { /* ignore */ }
+    }
     s.mainListWidgetInstalled = false;
     s.mainListRequestRender = undefined;
+    s.scopedRenderPending = false;
     s.lastMainListSignature = undefined;
-    return;
+    s.visibleScope?.setMounted?.(Boolean(s.overlay));
+    return false;
   }
   if (!s.mainListWidgetInstalled) {
     try {
@@ -421,9 +815,11 @@ function refreshMainListWidget(): void {
       s.mainListWidgetInstalled = true;
     } catch { /* ignore */ }
   }
-  if (changed) {
+  s.visibleScope?.setMounted?.(s.mainListWidgetInstalled || Boolean(s.overlay));
+  if (changed && request) {
     try { s.mainListRequestRender?.(); } catch { /* ignore */ }
   }
+  return changed;
 }
 
 function themeFg(ctx: ExtensionContext): (color: string, value: string) => string {
@@ -459,22 +855,69 @@ const BACK_TO_MAIN = "← main (Esc)";
 const BACK_TARGET = "back-to-main";
 
 function highlightPointerTarget(theme: unknown, line: string, width: number): string {
-  const colors = theme as { bg?(color: string, value: string): string } | undefined;
-  return colors?.bg?.("selectedBg", line + " ".repeat(Math.max(0, width - piVisibleWidth(line))))
-    ?? themeFgFromTheme(theme)("accent", line);
+  const colors = theme as { bg?(color: string, value: string): string; inverse?(text: string): string } | undefined;
+  const padded = line + " ".repeat(Math.max(0, width - piVisibleWidth(line)));
+  const shaded = colors?.bg?.("selectedBg", padded);
+  // Pi's terminal theme can map the selected background to the default background.
+  if (shaded && !shaded.startsWith("\x1b[49m")) return shaded;
+  return colors?.inverse?.(padded) ?? themeFgFromTheme(theme)("accent", padded);
 }
 
-function createPointerNavigation(targetAt: (event: WidgetMouseEvent) => string | undefined, activate: (target: string) => boolean) {
+const VIEW_TARGET = "navigator-layout";
+const STYLE_TARGET = "navigator-tool-style";
+
+function switchNavigatorView(): boolean {
+  try {
+    setNavigatorView(getNavigatorView() === "tree" ? "flatten" : "tree");
+  } catch (error) {
+    state().uiCtx?.ui.notify(`Navigator layout: ${error instanceof Error ? error.message : String(error)}`, "error");
+  }
+  return true;
+}
+
+function viewSwitch(width: number, theme?: unknown, hovered = false) {
+  const tree = getNavigatorView() === "tree";
+  const fg = themeFgFromTheme(theme);
+  const label = width >= 18
+    ? fg("dim", "≡ ") + fg(tree ? "dim" : "accent", tree ? "Flat" : "[Flat]") + fg("dim", " / ") + fg(tree ? "accent" : "dim", tree ? "[Tree]" : "Tree")
+    : fg("accent", tree ? "Tree" : "Flat");
+  const size = piVisibleWidth(label);
+  const text = hovered ? highlightPointerTarget(theme, label, size) : label;
+  return { start: width - size, text };
+}
+
+function renderViewSwitch(line: string, width: number, theme: unknown, hovered: boolean): string {
+  const control = viewSwitch(width, theme, hovered);
+  if (control.start < 0) return line;
+  const left = control.start > 1 ? piTruncateToWidth(line, control.start - 1) : "";
+  return left + " ".repeat(Math.max(0, control.start - piVisibleWidth(left))) + control.text;
+}
+
+function toolStyleSwitch(width: number, compact: boolean, theme: unknown, hovered: boolean) {
+  const fg = themeFgFromTheme(theme);
+  const label = fg("dim", "⚒ ") + fg(compact ? "accent" : "dim", compact ? "[Compact]" : "Compact")
+    + fg("dim", " / ") + fg(compact ? "dim" : "accent", compact ? "Full" : "[Full]");
+  const size = piVisibleWidth(label);
+  return { start: width - size, text: hovered ? highlightPointerTarget(theme, label, size) : label };
+}
+
+function createPointerNavigation(host: NavigatorPointerHost, targetAt: (event: WidgetMouseEvent) => string | undefined, activate: (target: string) => boolean) {
   let hovered: string | undefined;
   let pressed: { target: string; y: number } | undefined;
+  const setPointer = createNavigatorPointer(host, () => {
+    if (!hovered) return;
+    hovered = undefined;
+    host.requestRender?.();
+  });
   return {
     get hovered() { return hovered; },
-    reset() { hovered = undefined; pressed = undefined; },
+    reset() { setPointer(); hovered = undefined; pressed = undefined; },
     handleMouse(event: WidgetMouseEvent): WidgetMouseResult | undefined {
       if (event.type === "move" || event.type === "leave") {
         const target = event.type === "leave" ? undefined : targetAt(event);
         const changed = hovered !== target;
         hovered = target;
+        setPointer(target ? "pointer" : undefined);
         return changed || target ? { handled: true, render: changed } : undefined;
       }
       if (event.button !== "left" || event.shift || event.alt || event.ctrl) {
@@ -501,51 +944,93 @@ function createMainListWidget(tui: { requestRender?(): void }, theme: unknown, d
   // navigatorId per rendered line, so a pointer row resolves by structure, never by row text.
   let lineOwners: Array<string | undefined> = [];
   let lineWidth = MAIN_LIST_FALLBACK_WIDTH;
+  let layoutWidth = lineWidth;
+  let styleStart: number | undefined;
   const rowAt = (event: WidgetMouseEvent): string | undefined => {
     const width = Number.isFinite(event.width) && event.width > 0 ? Math.floor(event.width) : lineWidth;
     if (!Number.isFinite(event.x) || event.x < 0 || event.x >= width) return undefined;
     if (!Number.isInteger(event.y) || event.y < 0 || event.y >= lineOwners.length) return undefined;
     const id = lineOwners[event.y];
+    if (id === STYLE_TARGET || id === VIEW_TARGET && layoutWidth < lineWidth) {
+      if (styleStart !== undefined && event.x >= styleStart) return STYLE_TARGET;
+    }
+    if (id === VIEW_TARGET) {
+      const start = viewSwitch(layoutWidth).start;
+      return start >= 0 && event.x >= start && event.x < layoutWidth ? id : undefined;
+    }
     return id && state().mainListRows?.some((row) => row.navigatorId === id) ? id : undefined;
   };
-  const pointer = createPointerNavigation(rowAt, openNavigatorRow);
+  const pointer = createPointerNavigation(tui, rowAt, target => {
+    if (target === VIEW_TARGET) return switchNavigatorView();
+    if (target !== STYLE_TARGET) return openNavigatorRow(target);
+    const control = activeToolStyle();
+    if (!control) return false;
+    control.select(!control.enabled());
+    return true;
+  });
   return {
     render(width: number): string[] {
+      state().scopedRenderPending = false;
       const rows = state().mainListRows ?? [];
+      const control = activeToolStyle();
+      styleStart = undefined;
       syncMainListSelection(rows);
-      if (!rows.length) {
+      if (!rows.length && !control) {
         state().lastMainListLines = undefined;
         lineOwners = [];
         pointer.reset();
         return [];
       }
-      const layout = buildMainListLayout(rows, renderWidth(width), deps.truncate, themeFgFromTheme(theme), {
+      const layout = rows.length ? buildMainListLayout(rows, renderWidth(width), deps.truncate, themeFgFromTheme(theme), {
         selectedId: state().mainListFocused ? state().mainListSelectedId : undefined,
         focused: state().mainListFocused === true,
-      });
+      }) : { lines: [""], owners: [VIEW_TARGET] };
       const armedRow = rows.find((row) => row.navigatorId === state().mainListCloseArm?.id);
-      const hint = closeHintFor(armedRow);
+      const hint = armedRow && state().mainListCloseArm?.hint;
       if (hint) { layout.lines.push(deps.truncate(`   ${hint}`, renderWidth(width))); layout.owners.push(undefined); }
       lineWidth = renderWidth(width);
+      layoutWidth = lineWidth;
       // The leading gap line belongs to the widget too, so its slot stays ownerless.
-      let rawLines = ["", ...layout.lines];
-      lineOwners = [undefined, ...layout.owners];
+      let rawLines = rows.length ? ["", ...layout.lines] : layout.lines;
+      lineOwners = rows.length ? [undefined, ...layout.owners] : layout.owners;
       const budget = Math.max(0, Math.floor(panelLayout.availableRows()));
       if (rawLines.length > budget) {
         const selected = state().mainListFocused ? lineOwners.indexOf(state().mainListSelectedId) : -1;
         const count = Math.max(0, budget - 1);
         const start = selected >= 0 ? Math.max(0, Math.min(selected - Math.floor(count / 2), rawLines.length - count)) : 2;
         rawLines = rawLines.slice(start, start + count);
-        lineOwners = lineOwners.slice(start, start + count);
+        // The summary owns the layout switch in the clipped viewport.
+        lineOwners = lineOwners.slice(start, start + count).map(id => id === VIEW_TARGET ? undefined : id);
         const visible = new Set(lineOwners.filter(Boolean));
         if (budget > 0) {
           const hidden = rows.length - visible.size;
           rawLines.push(deps.truncate(hidden ? `   +${hidden} tasks` : `   ${rows.length} tasks`, renderWidth(width)));
-          lineOwners.push(undefined);
+          lineOwners.push(VIEW_TARGET);
         }
       }
-      const lines = rawLines.map((line, index) =>
-        pointer.hovered && lineOwners[index] === pointer.hovered ? highlightPointerTarget(theme, line, lineWidth) : line);
+      const style = control && toolStyleSwitch(lineWidth, control.enabled(), theme, pointer.hovered === STYLE_TARGET);
+      const footer = lineOwners.indexOf(VIEW_TARGET);
+      if (style && style.start >= 0 && footer >= 0) {
+        if (style.start >= 21) {
+          styleStart = style.start;
+          layoutWidth = styleStart - 3;
+        } else if (rawLines.length < budget) {
+          rawLines.splice(footer + 1, 0, "");
+          lineOwners.splice(footer + 1, 0, STYLE_TARGET);
+        }
+      }
+      const lines = rawLines.map((line, index) => {
+        const id = lineOwners[index];
+        if (id === VIEW_TARGET) {
+          const layout = renderViewSwitch(line, layoutWidth, theme, pointer.hovered === VIEW_TARGET);
+          return style && layoutWidth < lineWidth ? `${layout}   ${style.text}` : layout;
+        }
+        if (id === STYLE_TARGET && style) {
+          styleStart = style.start;
+          return " ".repeat(style.start) + style.text;
+        }
+        return pointer.hovered && id === pointer.hovered ? highlightPointerTarget(theme, line, lineWidth) : line;
+      });
       state().lastMainListLines = lines;
       return lines;
     },
@@ -582,21 +1067,29 @@ function splitRowKey(key: string): { providerId: string; id: string } {
   return { providerId: key.slice(0, idx), id: key.slice(idx + 1) };
 }
 
-function listRows(now = Date.now()): InternalRow[] {
+function listRows(now = Date.now(), invalidated?: ReadonlySet<string>): InternalRow[] {
   const rows: InternalRow[] = [];
+  const cache = state().providerRows ??= new Map();
   for (const provider of providers()) {
-    let providerRows: BackgroundWorkRow[] = [];
-    try { providerRows = provider.listRows(now) ?? []; } catch { providerRows = []; }
+    const cached = invalidated?.has(provider.id) === false ? cache.get(provider.id) : undefined;
+    let providerRows = cached?.rows ?? [];
+    if (!cached) try { providerRows = provider.listRows(now) ?? []; } catch { providerRows = []; }
+    const rawRows = providerRows;
     providerRows = [...providerRows, ...[...(state().launchFailures?.values() ?? [])].filter(row => row.providerId === provider.id)];
     const retention = state().terminalRows ??= new Map();
     if (!retention.has(provider.id)) retention.set(provider.id, createTerminalRowRetention());
     if (isNavigatorUiAvailable(state().uiCtx)) providerRows = retention.get(provider.id)!.merge(providerRows, now);
     const orderedProviderRows = [...providerRows].sort((a, b) => b.sortStartedAt - a.sortStartedAt || rowDisplayName(a).localeCompare(rowDisplayName(b)));
-    let showSection = orderedProviderRows.length > 0 || provider.parentRow !== undefined;
-    try { showSection = provider.showSection?.(orderedProviderRows, now) ?? showSection; } catch { showSection = false; }
+    let showSection = cached?.showSection ?? (orderedProviderRows.length > 0 || provider.parentRow !== undefined);
+    let parentRow = cached?.parent ?? null;
+    if (!cached) {
+      try { showSection = provider.showSection?.(orderedProviderRows, now) ?? showSection; } catch { showSection = false; }
+      if (showSection || (getNavigatorView() === "tree" && provider.parentRow)) {
+        try { parentRow = provider.parentRow?.(now) ?? null; } catch { parentRow = null; }
+      }
+      cache.set(provider.id, { rows: rawRows, showSection, parent: parentRow });
+    }
     if (!showSection && !(getNavigatorView() === "tree" && provider.parentRow)) continue;
-    let parentRow: BackgroundWorkRow | null = null;
-    try { parentRow = provider.parentRow?.(now) ?? null; } catch { parentRow = null; }
     if (parentRow) {
       rows.push({
         ...parentRow,
@@ -737,7 +1230,7 @@ function buildMainListLayout(
       if (row.ownerGroupLabel) push(`  ${dim(row.ownerGroupLabel, fg)}`);
       push(formatMainListRow(row, options.focused === true && row.navigatorId === options.selectedId, fg, width), row.navigatorId);
     }
-    push(""); push(shortcutsLine(options.focused === true, fg));
+    push(""); push(shortcutsLine(options.focused === true, fg), VIEW_TARGET);
     return {lines: lines.map(line => safeTruncate(line, width, truncate)), owners};
   }
   const grouped = new Map<string, InternalRow[]>();
@@ -746,7 +1239,7 @@ function buildMainListLayout(
     existing.push(row);
     grouped.set(row.providerLabel, existing);
   }
-  const orderedLabels = providers().map((provider) => provider.label).filter((label) => grouped.has(label));
+  const orderedLabels = [...new Set(providers().map((provider) => provider.label).filter((label) => grouped.has(label)))];
   for (const label of grouped.keys()) if (!orderedLabels.includes(label)) orderedLabels.push(label);
   for (let i = 0; i < orderedLabels.length; i += 1) {
     const label = orderedLabels[i]!;
@@ -759,14 +1252,14 @@ function buildMainListLayout(
     }
   }
   push("");
-  push(shortcutsLine(options.focused === true, fg));
+  push(shortcutsLine(options.focused === true, fg), VIEW_TARGET);
   return { lines: lines.map((line) => safeTruncate(line, width, truncate)), owners };
 }
 
 function shortcutsLine(focused: boolean, fg: (color: string, value: string) => string): string {
   const selected = state().mainListRows?.find(row => row.navigatorId === state().mainListSelectedId);
   const keys = focused
-    ? `↑↓ switch · Enter detail${selected?.readOnly || selected?.parentRow ? "" : " · x stop"} · Esc unfocus`
+    ? `↑↓ switch · Enter ${selected?.enterAction ?? "detail"}${selected?.readOnly || selected?.parentRow ? "" : ` · x ${selected?.closeAction ?? "stop"}`} · Esc unfocus · v layout`
     : "← work navigator";
   return dim(keys, fg);
 }
@@ -776,12 +1269,11 @@ function providerGroupLabel(label: string, fg: (color: string, value: string) =>
   return fg("warning", normalized);
 }
 
-function formatMainListRow(row: InternalRow, selected: boolean, fg: (color: string, value: string) => string, width: number): string {
+function formatMainListRow(row: BackgroundWorkRow, selected: boolean, fg: (color: string, value: string) => string, width: number): string {
   const prefix = (selected ? fg("accent", "› ") : "  ") + (row.treeDepth === 1 ? dim(`    ${row.lastChild ? "└─" : "├─"} `, fg) : "");
   const name = rowDisplayName(row);
   const summary = singleLine(rowSummary(row));
-  const indicator = statusIndicator(row);
-  const status = fg(indicator.color, indicator.glyph);
+  const status = fg(toneColor(row.statusTone, row.status), statusGlyph(row));
   const elapsed = singleLine(row.elapsed || "-");
   const elapsedWidth = Math.min(Math.max(piVisibleWidth(elapsed), 4), 12);
   const statusWidth = 2;
@@ -797,19 +1289,43 @@ function formatMainListRow(row: InternalRow, selected: boolean, fg: (color: stri
   return `${left}${" ".repeat(gap)}${right}`;
 }
 
-function statusGlyph(row: InternalRow): string {
+// Infer presentation only. A plain process can be a server or a handwritten poller.
+function runningGlyph(row: BackgroundWorkRow): string {
+  if (row.kind === "ssh connection") return "∞";
+  if (row.kind === "watch" || row.kind === "command_watch") return "👁";
+  if (row.providerId !== "background-tasks") return RUNNING_DOT_GLYPH;
+
+  const command = (row.command ?? "").trim().replace(/^(?:\/\S*\/)?(?:ba|z)?sh\s+-[a-z]*c\s+['"]?/, "");
+  if (isPollingCommand(command)) return "👁";
+  if (isServerCommand(command) || /^(?:dev|development)[ -]server\b/i.test(row.name ?? "")) return "∞";
+  return row.treeDepth === 1 ? ">" : RUNNING_DOT_GLYPH;
+}
+
+function isPollingCommand(command: string): boolean {
+  if (/^(?:watch\s|gh\s+(?:run\s+watch\b|pr\s+checks\b.*\s--watch\b))/.test(command)
+      || /\/watch-pr-delivery\.mjs\s+--repo\b/.test(command)) return true;
+
+  if (!command.includes("sleep")) return false;
+  const loop = /(?:^|[;&|(\n])\s*(while|until|for)\s+/.exec(command);
+  if (!loop) return false;
+  const body = command.slice(loop.index + loop[0].length).split(/\bdone\b/, 1)[0]!;
+  if (!/\bsleep(?:\s|\()/.test(body)) return false;
+  return loop[1] === "until" || (loop[1] === "while" && body.startsWith("!"))
+    || /\b(?:curl|wget|pg_isready|nc|ping|gh|kubectl|grep|test|probe|check|status|break)\b|\[\s/.test(body);
+}
+
+function isServerCommand(command: string): boolean {
+  const start = command.replace(/^(?:cd\s+[^;&\n]+&&\s*)?(?:\w+=\S+\s+)*(?:exec\s+)?/, "");
+  return /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|serve|preview)(?:\s|$)/.test(start)
+    || /^(?:npx\s+)?(?:vite(?!\s+(?:build|optimize)\b)|next\s+dev|nuxt\s+dev|webpack\s+serve|http-server|serve|uvicorn|python3?\s+-m\s+http\.server)(?:\s|$)/.test(start);
+}
+
+function statusGlyph(row: BackgroundWorkRow): string {
   if (row.statusTone === "success") return "✓";
   if (row.statusTone === "failed") return "✕";
   if (row.statusTone === "warning") return "◇";
-  if (row.statusTone === "running") return RUNNING_DOT_GLYPH;
+  if (row.statusTone === "running") return runningGlyph(row);
   return "·";
-}
-
-function statusIndicator(row: InternalRow, now = Date.now()): { glyph: string; color: string } {
-  void now;
-  if (row.statusTone !== "running") return { glyph: statusGlyph(row), color: toneColor(row.statusTone, row.status) };
-  const glyph = row.treeDepth === 1 && row.providerId === "background-tasks" ? ">" : RUNNING_DOT_GLYPH;
-  return { glyph, color: "accent" };
 }
 
 function mainListSignature(rows: InternalRow[], options: { selectedId?: string; focused?: boolean; closeHint?: string | null } = {}): string {
@@ -847,7 +1363,7 @@ function stableFacts(facts: string[] | undefined): string[] {
   return (facts ?? []).filter((fact) => !/\bleft$/.test(singleLine(fact)));
 }
 
-function rowSummary(row: InternalRow): string {
+function rowSummary(row: BackgroundWorkRow): string {
   if (getNavigatorView() === "tree" && row.providerId === "background-tasks") {
     return [singleLine(row.status).replaceAll("_", " "), ...(row.facts ?? []).map(singleLine)].join(" · ");
   }
@@ -859,7 +1375,7 @@ function rowSummary(row: InternalRow): string {
     if (row.model) parts.push(row.effort ? `${singleLine(row.model)} ${singleLine(row.effort)}` : singleLine(row.model));
     if (row.tool) parts.push(singleLine(row.tool));
     if (row.tokens) parts.push(singleLine(row.tokens));
-    else if (row.primary) parts.push(singleLine(row.primary));
+    else if (!row.model && !row.tool && row.primary) parts.push(singleLine(row.primary));
     if (parts.length) return parts.join(" · ");
   }
   const facts = row.facts?.map(singleLine).filter(Boolean).join(" · ");
@@ -935,6 +1451,24 @@ function closeHintFor(row: InternalRow | undefined): string | null {
   try { return `${provider.armCloseLabel(row)} ${row.name || row.id}`; } catch { return null; }
 }
 
+type CloseArm = { id: string; armedAt: number; hint: string | null; backgroundStatus?: string };
+
+function armClose(row: InternalRow, armedAt: number): CloseArm {
+  return {
+    id: row.navigatorId, armedAt, hint: closeHintFor(row),
+    backgroundStatus: row.providerId === "background-tasks" ? row.status : undefined,
+  };
+}
+
+function refreshBackgroundCloseHint(arm: CloseArm | undefined, rows: InternalRow[]): void {
+  // Background's label depends on row status. Other providers can read their own observation in armCloseLabel.
+  if (arm?.backgroundStatus === undefined) return;
+  const row = rows.find(row => row.navigatorId === arm.id);
+  if (!row || row.status === arm.backgroundStatus) return;
+  arm.backgroundStatus = row.status;
+  arm.hint = closeHintFor(row);
+}
+
 function installNavigatorEditor(ui: any, deps: HostDeps): unknown {
   const prev = typeof ui.getEditorComponent === "function" ? ui.getEditorComponent() : undefined;
   if (prev && prev[FACTORY_MARK] === true) {
@@ -1000,6 +1534,10 @@ function wrapEditor(inner: any, deps: HostDeps): unknown {
   return proxy;
 }
 
+function activateProviderView(row: InternalRow | undefined): boolean {
+  return Boolean(row?.enterAction && state().providers.get(row.providerId)?.handleDetailInput?.(row.id, "enter"));
+}
+
 function handleMainListInput(data: string, deps: HostDeps): boolean {
   const s = state();
   if (!s.mainListFocused && deps.isOpenTrigger(data)) {
@@ -1020,6 +1558,7 @@ function handleMainListInput(data: string, deps: HostDeps): boolean {
     focusMainList();
     return true;
   }
+  if (data === "v") return switchNavigatorView();
   if (deps.matchKey(data, "up")) {
     clearMainListCloseArm();
     if (moveMainListSelection(-1)) {
@@ -1037,6 +1576,11 @@ function handleMainListInput(data: string, deps: HostDeps): boolean {
     return true;
   }
   if (deps.matchKey(data, "enter")) {
+    if (activateProviderView(selectedMainListRow())) {
+      unfocusMainList();
+      dismissOverlay();
+      return true;
+    }
     openNavigator();
     return true;
   }
@@ -1087,7 +1631,7 @@ function handleMainListCloseKey(): void {
     return;
   }
   clearMainListCloseArm();
-  s.mainListCloseArm = { id: row.navigatorId, armedAt: now };
+  s.mainListCloseArm = armClose(row, now);
   s.mainListCloseArmTimer = setTimeout(() => {
     clearMainListCloseArm();
     refreshMainListWidget();
@@ -1137,7 +1681,10 @@ function openNavigator(): void {
     let overlayRef: NavigatorState["overlay"];
     let handle: { focus?(): void; unfocus?(options?: { target: unknown }): void } | undefined;
     const release = () => {
-      if (overlayRef && s.overlay === overlayRef) s.overlay = undefined;
+      if (overlayRef && s.overlay === overlayRef) {
+        s.overlay = undefined;
+        s.visibleScope?.setMounted?.(s.mainListWidgetInstalled === true);
+      }
     };
     const opened = (ctx.ui as any).custom((tui: any, theme: any, _keybindings: any, done: (v: null) => void) => {
       const component = createOverlayComponent(rows, deps, tui, theme, (value) => {
@@ -1161,12 +1708,15 @@ function openNavigator(): void {
       overlayRef = {
         showDetail: (navigatorId) => component.showDetail(navigatorId),
         refreshDetail: () => component.refreshDetail(),
+        refreshCloseHint: (rows) => component.refreshCloseHint(rows),
+        notify: (providerId, change) => component.notify(providerId, change),
         focus: () => {
         if (s.overlay !== overlayRef) return;
         try { handle?.focus?.(); } catch { /* ignore */ }
       },
       };
       s.overlay = overlayRef;
+      s.visibleScope?.setMounted?.(true);
       disposeToken = () => component.dismiss();
       s.dispose = disposeToken;
       return component;
@@ -1199,27 +1749,76 @@ function createOverlayComponent(
   const initializedSections = new Set<string>();
   let detailId: string = initialDetailId;
   const initialRow = initialRows.find((row) => row.navigatorId === detailId);
-  prepareDetail(detailId,{logTailLines:logTailRows});
-  let detail: BackgroundWorkDetail | null = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? (initialRow ? fallbackDetail(initialRow) : null);
-  applyDefaultExpandedSections(detail, expandedSections, initializedSections);
+  let stopObservation: (() => void) | undefined;
+  let detailSubscription: { providerId: string; id: string; revision?: NavigatorChange["revision"]; provider?: BackgroundWorkProvider };
+  function observeDetail() {
+    stopObservation?.();
+    const { providerId, id } = splitRowKey(detailId);
+    const provider = state().providers.get(providerId);
+    const subscription = detailSubscription = { providerId, id, provider };
+    const scope = state().visibleScope;
+    let registering = true;
+    stopObservation = scope && provider?.observeDetail?.(id, change => {
+      if (registering || closed || detailSubscription !== subscription || state().visibleScope !== scope) return;
+      if (change) {
+        routeChange(scope, change, () => {
+          if (detailSubscription === subscription && state().visibleScope === scope) notifyDetail(providerId, change);
+        });
+      } else refreshDetail();
+    }, scope);
+    registering = false;
+  }
+  function notifyDetail(providerId: string, change: NavigatorChange) {
+    const subscription = detailSubscription;
+    if (closed || subscription.providerId !== providerId || (change.id && change.id !== subscription.id)
+      || subscription.revision === change.revision) return;
+    subscription.revision = change.revision;
+    pendingChanges(state()).detail = () => {
+      if (closed || detailSubscription !== subscription || state().providers.get(providerId) !== subscription.provider) return false;
+      updateDetail();
+      requestScopedRender(requestRender);
+      return true;
+    };
+  }
+  function updateDetail() {
+    detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? detail;
+    applyDefaultExpandedSections(detail, expandedSections, initializedSections);
+    startDetailTimer();
+  }
+  function refreshDetail() {
+    if (closed) return;
+    const scope = state().visibleScope;
+    if (scope?.currentOrDefer?.(refreshDetail) === false) return;
+    const { providerId } = detailSubscription;
+    if (state().providers.get(providerId) !== detailSubscription.provider) observeDetail();
+    prepareDetail(detailId,{logTailLines:logTailRows});
+    updateDetail();
+    requestRender();
+  }
+  let detail: BackgroundWorkDetail | null = initialRow ? fallbackDetail(initialRow) : null;
   {
     const idx = overlayState.rows.findIndex((row) => row.navigatorId === detailId);
     if (idx >= 0) overlayState.selected = idx;
   }
-  let closeArm: { id: string; armedAt: number } | undefined;
+  let closeArm: CloseArm | undefined;
   let closeArmTimer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
   let transcriptDetail: BackgroundWorkDetail | null = null;
   let transcriptComponent: Component | null = null;
   let pointerTargets: Array<string | undefined> = [];
   let pointerWidth = 0;
-  const pointer = createPointerNavigation((event) => {
+  const pointer = createPointerNavigation(tui, (event) => {
     if (closed || !Number.isInteger(event.y) || !Number.isFinite(event.x) || event.x < 0 || event.x >= pointerWidth) return undefined;
     const target = pointerTargets[event.y];
     if (target === BACK_TARGET) return event.x >= 3 && event.x < 3 + visibleWidth(BACK_TO_MAIN) ? target : undefined;
-    return target && listRows().some((row) => row.navigatorId === target) ? target : undefined;
+    if (target === VIEW_TARGET) {
+      const start = viewSwitch(pointerWidth).start;
+      return start >= 0 && event.x >= start ? target : undefined;
+    }
+    return target && state().mainListRows?.some(row => row.navigatorId === target) ? target : undefined;
   }, (target) => {
     if (target === BACK_TARGET) { backToMain(); return true; }
+    if (target === VIEW_TARGET) return switchNavigatorView();
     refreshRows();
     const index = overlayState.rows.findIndex((row) => row.navigatorId === target);
     if (index < 0) return false;
@@ -1287,7 +1886,10 @@ function createOverlayComponent(
     const row = selectedRow();
     if (!row) return;
     clearCloseArm();
-    detailId = row.navigatorId;
+    if (detailId !== row.navigatorId) {
+      detailId = row.navigatorId;
+      observeDetail();
+    }
     expandedSections.clear();
     initializedSections.clear();
     prepareDetail(detailId,{logTailLines:logTailRows});
@@ -1297,11 +1899,18 @@ function createOverlayComponent(
     requestRender();
   }
 
+  observeDetail();
+  prepareDetail(detailId,{logTailLines:logTailRows});
+  detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? detail;
+  applyDefaultExpandedSections(detail, expandedSections, initializedSections);
   startDetailTimer();
 
   function close(): void {
     if (closed) return;
     closed = true;
+    state().scopedRenderPending = false;
+    pointer.reset();
+    stopObservation?.(); stopObservation = undefined;
     clearCloseArm();
     detailScheduler.dispose();
     try { done(null); } catch { /* ignore */ }
@@ -1313,6 +1922,7 @@ function createOverlayComponent(
   }
 
   function handleCloseKey(): void {
+    refreshRows(state().mainListRows ?? overlayState.rows);
     const row = selectedRow();
     if (!row || row.parentRow || row.readOnly) return;
     const now = Date.now();
@@ -1339,7 +1949,7 @@ function createOverlayComponent(
       return;
     }
     clearCloseArm();
-    closeArm = { id: row.navigatorId, armedAt: now };
+    closeArm = armClose(row, now);
     closeArmTimer = setTimeout(() => {
       closeArmTimer = undefined;
       closeArm = undefined;
@@ -1377,6 +1987,7 @@ function createOverlayComponent(
 
   return {
     render(width: number) {
+      state().scopedRenderPending = false;
       closeIfEditorReplaced();
       // The main-list refresh owns provider I/O; streaming paints reuse its snapshot.
       refreshRows(state().mainListRows ?? []);
@@ -1385,7 +1996,7 @@ function createOverlayComponent(
         focused: true,
       });
       const armedRow = overlayState.rows.find((row) => row.navigatorId === closeArm?.id);
-      const hint = closeHintFor(armedRow);
+      const hint = armedRow && closeArm?.hint;
       if (hint) { rail.lines.push(deps.truncate(`   ${hint}`, renderWidth(width))); rail.owners.push(undefined); }
       const railLines = rail.lines;
       const editorLines = renderEditorLines(width);
@@ -1423,6 +2034,7 @@ function createOverlayComponent(
       pointerTargets = allTargets.slice(start);
       pointerWidth = renderWidth(width);
       return allLines.slice(start).map((line, index) => {
+        if (pointerTargets[index] === VIEW_TARGET) return renderViewSwitch(line, pointerWidth, theme, pointer.hovered === VIEW_TARGET);
         if (!pointer.hovered || pointerTargets[index] !== pointer.hovered) return line;
         if (pointer.hovered === BACK_TARGET) return line;
         return highlightPointerTarget(theme, line, width);
@@ -1433,6 +2045,7 @@ function createOverlayComponent(
     },
     handleInput(data: string) {
       if (closed) return;
+      if (data === "v") { switchNavigatorView(); requestRender(); return; }
       if (data === "x" || data === "X" || deps.matchKey(data, "x") || deps.matchKey(data, "X")) {
         handleCloseKey();
         return;
@@ -1452,6 +2065,7 @@ function createOverlayComponent(
       }
       else if (deps.matchKey(data, "enter")) {
         const row = selectedRow();
+        if (activateProviderView(row)) { backToMain(); return; }
         if (row?.parentRow || row?.navigatorId !== detailId) openDetail();
         else {
           const sectionId = firstToggleableSectionId(detail);
@@ -1461,11 +2075,12 @@ function createOverlayComponent(
           requestRender();
         }
       }
-      else if (data === "m" || data === "M" || data === "\x13" || deps.matchKey(data, "ctrl+s")) {
+      else if (data === "o" || data === "m" || data === "M" || data === "\x13" || deps.matchKey(data, "ctrl+s")) {
         const row = selectedRow();
         const provider = row ? state().providers.get(row.providerId) : undefined;
-        const key = data === "m" || data === "M" ? "m" : "ctrl+s";
+        const key = data === "o" ? "o" : data === "m" || data === "M" ? "m" : "ctrl+s";
         if (!row || !provider?.handleDetailInput?.(row.id, key)) return;
+        if (key === "o") { backToMain(); return; }
         detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? detail;
         applyDefaultExpandedSections(detail, expandedSections, initializedSections);
         refreshMainListWidget();
@@ -1483,14 +2098,9 @@ function createOverlayComponent(
       }
     },
     /** Observation arrival updates this row without resetting selection or folded sections. */
-    refreshDetail() {
-      if (closed) return;
-      prepareDetail(detailId,{logTailLines:logTailRows});
-      detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? detail;
-      applyDefaultExpandedSections(detail, expandedSections, initializedSections);
-      startDetailTimer();
-      requestRender();
-    },
+    refreshDetail,
+    refreshCloseHint(rows: InternalRow[]) { refreshBackgroundCloseHint(closeArm, rows); },
+    notify: notifyDetail,
     /** Show another row's detail in this overlay (the main list moved while it was unfocused). */
     showDetail(navigatorId: string) {
       if (closed) return;
@@ -1507,6 +2117,7 @@ function createOverlayComponent(
     dispose() {
       pointer.reset();
       pointerTargets = [];
+      stopObservation?.(); stopObservation = undefined;
       clearCloseArm();
       detailScheduler.dispose();
     },
@@ -1646,7 +2257,7 @@ function buildDetailLines(
   const foldedAction = toggleableSectionId
     ? (options.expandedSections?.has(toggleableSectionId) ? "Enter collapse" : "Enter expand")
     : null;
-  const actions = [foldedAction, ...(detail.footerActions?.length ? detail.footerActions : ["x close"]), "l 10/25"].filter(Boolean).join(" · ");
+  const actions = [foldedAction, ...(detail.footerActions?.length ? detail.footerActions : ["x close"]), detail.evidence.label && "l 10/25"].filter(Boolean).join(" · ");
   lines.push(`   ${options.backControl ?? fg("accent", BACK_TO_MAIN)}${dim(` · ${actions}`, fg)}`);
   lines.push("");
   lines.push(`   status   ${fg(toneColor(detail.statusTone, detail.status), detail.status)}`);
@@ -1689,11 +2300,11 @@ function buildDetailLines(
       lines.push(dim(section(`${detail.evidence.label} · showing ${shown.length}/${wrapped.length} rows`, width), fg));
       for (const raw of shown) lines.push(raw ? `   ${raw}` : "   ");
     }
-  } else {
+  } else if (detail.evidence.label) {
     const tailEvidence = isTailEvidence(detail);
     const evidenceLabel = tailEvidence ? `${detail.evidence.label} · latest ${tailRows} rows` : detail.evidence.label;
     lines.push(dim(section(evidenceLabel, width), fg));
-    const wrapped = /log/i.test(detail.evidence.label)
+    const wrapped = detail.evidence.format === "diagnostic" || /log/i.test(detail.evidence.label)
       ? wrapLogText(body, width - 6)
       : wrapEvidenceText(body, width - 6);
     let shown = tailEvidence ? wrapped.slice(-tailRows) : wrapped;
@@ -1732,7 +2343,7 @@ function applyDefaultExpandedSections(detail: BackgroundWorkDetail | null, expan
 }
 
 function isFoldableEvidence(detail: BackgroundWorkDetail): boolean {
-  return !isTailEvidence(detail);
+  return Boolean(detail.evidence.label) && detail.evidence.format !== "diagnostic" && !isTailEvidence(detail);
 }
 
 function isTailEvidence(detail: BackgroundWorkDetail): boolean {
@@ -1845,7 +2456,7 @@ function splitVisiblePrefix(value: string, width: number): [string, string] {
 
 function cycleLogTailRows(current: number): number {
   const idx = LOG_TAIL_ROW_CHOICES.findIndex((value) => value === current);
-  return LOG_TAIL_ROW_CHOICES[(idx + 1) % LOG_TAIL_ROW_CHOICES.length];
+  return LOG_TAIL_ROW_CHOICES[(idx + 1) % LOG_TAIL_ROW_CHOICES.length]!;
 }
 
 function toneColor(tone: BackgroundWorkStatusTone | undefined, status: string): string {
@@ -1919,8 +2530,7 @@ function truncateVisible(value: string, width: number): string {
 /**
  * Render one provider detail with the overlay line builder and the main-list
  * row formatter. Callers must already be inside the process that registered
- * the provider. `listedIds` is the live list; `rowLine` uses the same
- * formatter on the detail payload when the live list has filtered the run.
+ * the provider. `rowLine` is null when the provider no longer lists the item.
  */
 export function renderRegisteredWorkDetail(providerId: string, id: string, width = 100): {
   detail: BackgroundWorkDetail | null;
@@ -1956,28 +2566,11 @@ export function renderRegisteredWorkDetail(providerId: string, id: string, width
   } catch {
     lines = buildDetailLines(detail, width, truncate, fg, { logTailRows: 12 });
   }
-  const modelLine = detail.metadata.find((item) => item.label === "model")?.value ?? "";
-  const effortMatch = modelLine.match(/ · effort (.+)$/);
-  const elapsed = detail.metadata.find((item) => item.label === "elapsed")?.value ?? "-";
-  const row: InternalRow = {
-    providerId,
-    id: detail.id,
-    name: detail.title,
-    model: effortMatch ? modelLine.slice(0, effortMatch.index) : modelLine,
-    ...(effortMatch ? { effort: effortMatch[1] } : {}),
-    status: detail.status,
-    statusTone: detail.statusTone,
-    kind: "subagent",
-    elapsed,
-    primary: "",
-    sortStartedAt: 0,
-    navigatorId: rowKey(providerId, detail.id),
-    providerLabel: provider?.label ?? providerId,
-  };
+  const row = listed.find(item => item.id === id);
   return {
     detail,
     lines,
-    rowLine: formatMainListRow(row, true, fg, width),
+    rowLine: row ? formatMainListRow(row, true, fg, width) : null,
     listLines,
     listedIds,
   };

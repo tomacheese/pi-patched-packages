@@ -9,12 +9,18 @@
  */
 import { expireWaits, overdueOperations } from "./expiry.ts";
 import { setUpgradeFence } from "./upgrade.ts";
-import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, type ParentCallbackScope, type ParentCallbackPage, type RecentBackgroundTerminalPage } from './background-parent-callbacks.ts';
-import { BackgroundRequests } from "./background-requests.ts";
+import { ensureSharedCallbackClaims, parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, claimSharedParentCallbacks, receiptSharedParentCallback, type CallbackRecovery, type ParentCallbackScope, type ParentCallbackPage, type RecentBackgroundTerminalPage } from './background-parent-callbacks.ts';
+import { BackgroundRequests, ensureBackgroundRequestIndex } from "./background-requests.ts";
+import { installBackgroundRetentionFence, previewBackgroundHistory, removeBackgroundHistory, reserveBackgroundHistory } from "./background-retention.ts";
+import { backgroundRetentionEnabled, enableBackgroundRetention } from "./background-retention-transition.ts";
+import { BACKGROUND_RETENTION_TABLE, installEvidencePathFence, registerEvidencePathKeys } from "./background-retention-evidence.ts";
 import { StoreError } from "./errors.ts";
 import { SubagentLaunchJournal } from "./subagent-launch.ts";
-import { serverAssignmentCleanup, serverAssignmentCleanupRevision, resultSupervisionChanges, resultSupervision, resultSupervisions, resultScopeManaged, handoffResultScope, handoffResultSupervision, handoffResultSupervisions, recoverResultSupervision, publishSupervisedResult } from "./result-supervision.ts";
-import { acceptTaskCancellation, getTaskCancellation, recordTaskStopRequested, admitTaskCancellation, authorizedTaskCancellation, finishTaskCancellation, cancellationRuntimeEpoch, acceptAuthorizedTaskCancellation, taskCancellationManaged, pendingTaskCancellations, finishTaskCancellationIntent, unknownTaskCancellation } from "./task-cancellation.ts";
+import { installSharedSubagentJournal, SharedSubagentLaunchJournal } from "./shared-subagent-launch.ts";
+import { SHARED_OBSERVATION_SCOPE, sharedObservationLease } from "./shared-observation.ts";
+import { SupervisorReviews } from "./supervisor-reviews.ts";
+import { serverAssignmentCleanup, serverAssignmentCleanupRevision, resultSupervisionChanges, resultSupervision, resultSupervisions, activeResultSupervisionPage, resultScopeManaged, handoffResultScope, handoffResultSupervision, handoffResultSupervisions, recoverResultSupervision, publishSupervisedResult } from "./result-supervision.ts";
+import { acceptTaskCancellation, getTaskCancellation, recordTaskStopRequested, admitTaskCancellation, authorizedTaskCancellation, finishTaskCancellation, cancellationRuntimeEpoch, acceptAuthorizedTaskCancellation, taskCancellationManaged, pendingTaskCancellations, finishTaskCancellationIntent, unknownTaskCancellation, sharedCancellationOwner } from "./task-cancellation.ts";
 import type { TaskCancellationIntent, TaskCancellationRequest } from "./task-cancellation.ts";
 import { repairFailedResume, type RepairResumeInput } from "./recovery.ts";
 import { recordAssignmentOutcome, getAssignmentOutcome, inspectAssignmentOutcome, consumeAssignmentOutcome, registerAssignment, receiptAssignmentOutcome } from "./assignment-outcomes.ts";
@@ -27,8 +33,13 @@ import {
     requirePath,
 } from "./validate.ts";
 import { ensureSchema } from "./schema.ts";
+import { randomUUID } from "node:crypto";
+import { CONTRACTED_SCHEMA, ENROLLED_SCHEMA, OBSERVATION_SHARED_LAYOUT, SHARED_OBSERVATION_ADMISSION, contractCoordination, installCoordination, installManagedLaunchAuthority, OPERATION_RECORD_VERSION, requestedProtocol, verifyCoordination, type CoordinationStatus } from "./compatibility.ts";
+import { assertSharedBackgroundSupervisorState, freshSharedObservationNamespace, prepareEnrolledPath, prepareSharedBackgroundPath } from "./private-state.ts";
+import { SupervisorEvents } from "./supervisor-events.ts";
+import { SupervisorWork } from "./supervisor-work.ts";
 import { ensureAssignmentChanges } from "./assignment-changes.ts";
-import { createContext, openDatabase, run, type StoreContext } from "./sqlite.ts";
+import { columnNumber, createContext, getRow, getRows, openDatabase, run, type DatabaseLike, type StoreContext } from "./sqlite.ts";
 import {
     getOperation as readOperationRecord,
     listAssignmentCleanupOperations as readAssignmentCleanupOperations,
@@ -67,6 +78,8 @@ import {
     releaseResumeClaim as writeClaimRelease,
     transitionWaitPhase as writePhase,
 } from "./waits.ts";
+
+type Tail<T extends unknown[]> = T extends [unknown, ...infer Rest] ? Rest : never;
 import {
     claimOutbox as writeOutboxClaim,
     hasDeliveredWaitDependency as readDeliveredWaitDependency,
@@ -75,7 +88,7 @@ import {
     markOutboxDelivered as writeOutboxDelivery,
     releaseOutbox as writeOutboxRelease,
 } from "./outbox.ts";
-import { readOperationEvidence } from "./rows.ts";
+import { mapOperation, readOperationEvidence } from "./rows.ts";
 import {
     SCHEMA_VERSION,
     type AcknowledgeResultInput,
@@ -128,17 +141,27 @@ import {
 } from "./types.ts";
 
 export interface Store {
+    enableBackgroundRetention(): ReturnType<typeof enableBackgroundRetention>;
+    previewBackgroundHistory(...args: Tail<Parameters<typeof previewBackgroundHistory>>): ReturnType<typeof previewBackgroundHistory>;
+    reserveBackgroundHistory(...args: Tail<Parameters<typeof reserveBackgroundHistory>>): ReturnType<typeof reserveBackgroundHistory>;
+    removeBackgroundHistory(...args: Tail<Parameters<typeof removeBackgroundHistory>>): ReturnType<typeof removeBackgroundHistory>;
     overdueOperations(): OperationRecord[];
     expireWaits(): number;
     hasSubagentManagement(): boolean;
     serverAssignmentCleanupRevision(): number;
     serverAssignmentCleanup(limit: number, after?: Parameters<typeof serverAssignmentCleanup>[2]): ReturnType<typeof serverAssignmentCleanup>;
     resultSupervisionChanges(after?: Parameters<typeof resultSupervisionChanges>[1]): ReturnType<typeof resultSupervisionChanges>;
-    subagentLaunchJournal(): SubagentLaunchJournal;
+    subagentLaunchJournal(instance?: string): SubagentLaunchJournal;
+    sharedSubagentLaunchJournal(): SharedSubagentLaunchJournal;
+    sharedObservationLease(): ReturnType<typeof sharedObservationLease>;
+    supervisorReviews(): SupervisorReviews;
+    supervisorEvents(): SupervisorEvents;
+    supervisorWork(): SupervisorWork;
     resultScopeManaged(scope: string): boolean;
     handoffResultScope(input: Parameters<typeof handoffResultScope>[1]): ReturnType<typeof handoffResultScope>;
     resultSupervision(operationId: string): ReturnType<typeof resultSupervision>;
-    resultSupervisions(activeOnly?: boolean): ReturnType<typeof resultSupervisions>;
+    resultSupervisions(activeOnly?: boolean, hostId?: string): ReturnType<typeof resultSupervisions>;
+    activeResultSupervisionPage(limit: number, after?: number): ReturnType<typeof activeResultSupervisionPage>;
     handoffResultSupervision(input: Parameters<typeof handoffResultSupervision>[1]): ReturnType<typeof handoffResultSupervision>;
     handoffResultSupervisions(input: Parameters<typeof handoffResultSupervisions>[1]): ReturnType<typeof handoffResultSupervisions>;
     recoverResultSupervision(input: Parameters<typeof recoverResultSupervision>[1]): void;
@@ -148,7 +171,8 @@ export interface Store {
     pendingTaskCancellations(): ReturnType<typeof pendingTaskCancellations>;
     finishTaskCancellationIntent(input: Parameters<typeof finishTaskCancellationIntent>[1]): TaskCancellationIntent;
     cancellationRuntimeEpoch(instanceId?: string): number;
-    acceptAuthorizedTaskCancellation(input: { credential: string; runtimeEpoch: number }): TaskCancellationIntent;
+    acceptAuthorizedTaskCancellation(input: Parameters<typeof acceptAuthorizedTaskCancellation>[1]): ReturnType<typeof acceptAuthorizedTaskCancellation>;
+    sharedCancellationOwner(operationId: string): ReturnType<typeof sharedCancellationOwner>;
     admitTaskCancellation(input: Parameters<typeof admitTaskCancellation>[1]): void;
     authorizedTaskCancellation(credential: string): ReturnType<typeof authorizedTaskCancellation>;
     finishTaskCancellation(input: Parameters<typeof finishTaskCancellation>[1]): TaskCancellationIntent;
@@ -163,6 +187,10 @@ export interface Store {
     consumeAssignmentOutcome(input: Parameters<typeof consumeAssignmentOutcome>[1]): AssignmentOutcomeRecord;
     /** Schema version this handle verified on open. */
     readonly schemaVersion: number;
+    coordinationStatus(): CoordinationStatus;
+    getOperationRevision(operationId: string): { recordVersion: number; revision: number; operation: OperationRecord } | null;
+    /** Try to retire protocol 1 of a store created with mandatory enrollment. */
+    contractCoordination(): boolean;
     /** Database path this handle opened. */
     readonly path: string;
     /** Release the database handle. Subsequent calls are refused. */
@@ -171,9 +199,13 @@ export interface Store {
     // ---- operations ----
 
     backgroundRequests(): BackgroundRequests;
+    readEmbeddedUpgrade(): string | undefined;
+    replaceEmbeddedUpgrade(expected: string | undefined, next: string): boolean;
     parentRecoveryRevision(scope: ParentCallbackScope): number;
     setParentCallbackPending(taskId: string, pending: boolean): boolean;
     listPendingParentCallbacks(scope: ParentCallbackScope, options?: ParentCallbackPage): OperationRecord[];
+    claimSharedParentCallbacks(scope: ParentCallbackScope, branchIds: string[], instance: string, recovery?: CallbackRecovery): OperationRecord[];
+    receiptSharedParentCallback(scope: ParentCallbackScope, operationId: string, instance: string, branchIds?: string[], delivered?: boolean): boolean;
     listRecentBackgroundTerminals(options: RecentBackgroundTerminalPage): OperationRecord[];
     seedPendingParentCallbacks(options?: { limit?: number }): { done: boolean; seeded: number };
     setUpgradeFence(epoch: string | null): void;
@@ -338,13 +370,126 @@ export interface Store {
 
 export type { OperationFilter };
 
+function recordedSchema(db: DatabaseLike): unknown {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").get()) {
+        const firstTable = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' LIMIT 1").get();
+        if (firstTable) throw new StoreError("schema-version", "The database has tables but no schema_version. It was not written by the operation coordinator. Records are left in place.");
+        return undefined;
+    }
+    return db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value ?? null;
+}
+
+// Bump when a new startup migration requires replay even on an unchanged catalog.
+const SHARED_BACKGROUND_STARTUP = "shared_background_startup_v1";
+function sharedBackgroundStartupStamp(ctx: StoreContext): string {
+    // SQLite changes the catalog version on DDL. Metadata can change independently,
+    // including the protocol floor and the versions of installed guards.
+    return JSON.stringify([process.platform === "win32", getRow(ctx, "PRAGMA schema_version")?.schema_version,
+        getRows(ctx, "SELECT key,value FROM schema_meta WHERE key<>? ORDER BY key", SHARED_BACKGROUND_STARTUP)]);
+}
+
+function sharedBackgroundStartupCurrent(ctx: StoreContext): boolean {
+    const recorded = getRow(ctx, `SELECT value FROM schema_meta WHERE key=?
+        AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_callback_claims')`, SHARED_BACKGROUND_STARTUP)?.value;
+    return typeof recorded === "string" && recorded === sharedBackgroundStartupStamp(ctx);
+}
+
 export function openStore(options: StoreOptions): Store {
     const path = requirePath("path", options.path);
-    const db = openDatabase(path, { busyTimeoutMs: options.busyTimeoutMs ?? 5_000 });
-    const ctx: StoreContext = createContext(db, options.now ? { now: options.now } : {});
+    const protocol = requestedProtocol(options.coordination?.requires);
+    const enrolled = options.coordination?.enrolled;
+    if (enrolled && options.sharedBackground) throw new StoreError("coordination-compatibility", "Shared Background uses its own isolated layout.");
+    if (options.sharedBackground) prepareSharedBackgroundPath(path);
+    let consumerId: string | undefined;
+    if (enrolled) {
+        if (enrolled.role !== "owner" && enrolled.role !== "worker") throw new StoreError("validation", "Unknown coordination consumer role.");
+        requireId("buildId", enrolled.buildId);
+        prepareEnrolledPath(path);
+        consumerId = randomUUID();
+    }
+    const validate = (db: DatabaseLike): number => {
+        const raw = recordedSchema(db);
+        if (raw === undefined) {
+            if (options.sharedBackground) assertSharedBackgroundSupervisorState(path, true);
+            return enrolled ? ENROLLED_SCHEMA : SCHEMA_VERSION;
+        }
+        const sharedLayout = db.prepare("SELECT value FROM schema_meta WHERE key='shared_background_layout'").get()?.value;
+        const knownSharedLayout = sharedLayout === "1" || sharedLayout === OBSERVATION_SHARED_LAYOUT;
+        if (options.sharedBackground ? !knownSharedLayout || raw !== String(SCHEMA_VERSION) : sharedLayout !== undefined) {
+            const error = new StoreError("coordination-compatibility", "Shared Background requires a fresh isolated namespace or its exact recorded layout. Records are left in place.");
+            if (!options.sharedBackground) throw error;
+            throw Object.assign(error, { sharedBackgroundRefusal: {
+                cause: !knownSharedLayout ? "incompatible-layout" : "unsupported-schema",
+                observedSchema: typeof raw === "string" && /^\d{1,9}$/.test(raw) ? Number(raw) : null,
+                supportedSchema: SCHEMA_VERSION, migration: "refused",
+            } });
+        }
+        if (raw === String(ENROLLED_SCHEMA) || raw === String(CONTRACTED_SCHEMA)) {
+            if (!enrolled) throw new StoreError("schema-version", `Coordinator schema ${raw} requires enrolled consumers. Use the matching runtime and private state directory.`);
+            verifyCoordination(createContext(db), protocol);
+            return Number(raw);
+        }
+        if (enrolled) throw new StoreError("migration-deferred", "Existing coordinator state can have unenrolled legacy Direct, Daemon or worker consumers. Keep the compatible layout.");
+        if (typeof raw !== "string" || !["1", "2", "3", String(SCHEMA_VERSION)].includes(raw)) {
+            const version = typeof raw === "string" && /^\d+$/.test(raw) ? raw : JSON.stringify(raw);
+            throw new StoreError("schema-version", `Unsupported coordinator schema version ${version}. Use a build that understands the stored schema. Records are left in place.`);
+        }
+        if (db.prepare("SELECT 1 FROM schema_meta WHERE key IN ('coordination_layout','coordination_protocol_min','operation_record_version')").get()) {
+            verifyCoordination(createContext(db), protocol, options.sharedBackground);
+        }
+        return SCHEMA_VERSION;
+    };
+    let sharedBackgroundReady = false;
+    const db = openDatabase(path, { busyTimeoutMs: options.busyTimeoutMs ?? 5_000, validate(db) {
+        if (!options.sharedBackground) return validate(db);
+        // Read the layout and its startup stamp from one committed snapshot.
+        db.exec("BEGIN");
+        try {
+            validate(db);
+            sharedBackgroundReady = recordedSchema(db) !== undefined && sharedBackgroundStartupCurrent(createContext(db));
+        } finally { db.exec("ROLLBACK"); }
+    } });
+    let admitted = false;
+    let managedLaunchOwnerVerified = false;
+    const ctx: StoreContext = createContext(db, { now: options.now, admitMutation: () => {
+        if (admitted) verifyCoordination(ctx, protocol, options.sharedBackground);
+    } });
     try {
-        ensureSchema(ctx);
-        ensureAssignmentChanges(ctx);
+        registerEvidencePathKeys(db);
+        if (!sharedBackgroundReady) ctx.transaction(() => {
+            const schema = validate(db);
+            const fresh = recordedSchema(db) === undefined;
+            if (options.sharedBackground && !fresh && sharedBackgroundStartupCurrent(ctx)) return;
+            if (schema === SCHEMA_VERSION || fresh) {
+                ensureSchema(ctx, schema);
+                ensureAssignmentChanges(ctx);
+            }
+            if (backgroundRetentionEnabled(ctx)) {
+                installBackgroundRetentionFence(ctx);
+            } else if (getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", BACKGROUND_RETENTION_TABLE)) {
+                installEvidencePathFence(ctx);
+            }
+            installCoordination(ctx, schema, protocol);
+            if (options.sharedBackground && fresh) {
+                // Legacy Embedded opens and revalidates layout 1 before observing either source.
+                // Publish the new layout with the first schema, so no admitted legacy handle
+                // can predate it. Existing schemas never transition based on an idle snapshot.
+                const layout = options.initializeSharedObservation && freshSharedObservationNamespace(path) ? OBSERVATION_SHARED_LAYOUT : "1";
+                run(ctx, "INSERT INTO schema_meta VALUES ('shared_background_layout', ?)", layout);
+                db.exec(`CREATE TABLE shared_background_active (request_key TEXT PRIMARY KEY, operation_id TEXT UNIQUE) WITHOUT ROWID;
+                    CREATE TRIGGER shared_background_release AFTER UPDATE OF phase ON operations WHEN NEW.phase = 'terminal'
+                    BEGIN DELETE FROM shared_background_active WHERE operation_id=NEW.operation_id; END;`);
+            }
+            if (options.sharedBackground) {
+                ensureBackgroundRequestIndex(ctx);
+                ensureSharedCallbackClaims(ctx);
+                run(ctx, "INSERT OR REPLACE INTO schema_meta(key,value) VALUES (?,?)", SHARED_BACKGROUND_STARTUP, sharedBackgroundStartupStamp(ctx));
+            }
+            if (!options.sharedBackground && schema === SCHEMA_VERSION) installManagedLaunchAuthority(ctx, path);
+            if (enrolled && consumerId) run(ctx, "INSERT INTO coordination_consumers VALUES (?, ?, ?, ?, ?)",
+                consumerId, process.pid, enrolled.role, enrolled.buildId, protocol);
+        });
+        admitted = true;
     } catch (error) {
         try {
             db.close();
@@ -363,19 +508,69 @@ export function openStore(options: StoreOptions): Store {
             );
         }
     };
+    const coordinationStatus = () => {
+        alive();
+        return verifyCoordination(ctx, protocol, options.sharedBackground);
+    };
+    let sharedSubagentJournal: SharedSubagentLaunchJournal | undefined;
+    const assertDiscoveryScope = (scope: string) => {
+        if (scope === SHARED_OBSERVATION_SCOPE) throw new StoreError("validation", "Shared observation requires its fenced lease interface.");
+    };
 
     const store: Store = {
+        enableBackgroundRetention() { alive(); return enableBackgroundRetention(ctx, installBackgroundRetentionFence); },
+        previewBackgroundHistory(...args) { alive(); return previewBackgroundHistory(ctx, ...args); },
+        reserveBackgroundHistory(...args) { alive(); return reserveBackgroundHistory(ctx, ...args); },
+        removeBackgroundHistory(...args) { alive(); return removeBackgroundHistory(ctx, ...args); },
         overdueOperations() { alive(); return overdueOperations(ctx); },
         expireWaits() { alive(); return expireWaits(ctx); },
-        subagentLaunchJournal() { alive(); return new SubagentLaunchJournal(ctx, alive); },
+        subagentLaunchJournal(instance) {
+            if (options.sharedBackground || coordinationStatus().storageSchema !== SCHEMA_VERSION) {
+                throw new StoreError("coordination-compatibility", "Managed worker launches require the compatible schema-4 coordinator. Enrolled stores exclude the legacy worker bootstrap.");
+            }
+            if (instance || !managedLaunchOwnerVerified) {
+                if (!ctx.transaction(() => installManagedLaunchAuthority(ctx, path, { instance }))) {
+                    throw new StoreError("coordination-compatibility", "Managed launch admission deferred. Only the verified owner of the registered daemon can open its launch journal.");
+                }
+                managedLaunchOwnerVerified = instance !== undefined;
+            }
+            return new SubagentLaunchJournal(ctx, alive);
+        },
+        sharedSubagentLaunchJournal() {
+            if (!options.sharedBackground) throw new StoreError("coordination-compatibility", "Shared Subagents require the private Embedded namespace.");
+            coordinationStatus();
+            if (!sharedSubagentJournal) {
+                installSharedSubagentJournal(ctx);
+                sharedSubagentJournal = new SharedSubagentLaunchJournal(ctx, alive,
+                    () => !coordinationStatus().capabilities.includes(SHARED_OBSERVATION_ADMISSION));
+            }
+            return sharedSubagentJournal;
+        },
+        sharedObservationLease() {
+            if (!options.sharedBackground) throw new StoreError("coordination-compatibility", "Shared observation requires the private Embedded namespace.");
+            coordinationStatus();
+            return sharedObservationLease(ctx, alive);
+        },
+        supervisorReviews() { alive(); return new SupervisorReviews(ctx, alive, path); },
+        supervisorEvents() { alive(); return new SupervisorEvents(ctx, alive); },
+        supervisorWork() { alive(); return new SupervisorWork(ctx, alive); },
         resultScopeManaged(scope) { alive(); return resultScopeManaged(ctx, scope); },
-        handoffResultScope(input) { alive(); return handoffResultScope(ctx, input); },
+        handoffResultScope(input) {
+            alive();
+            assertDiscoveryScope(input.scope);
+            return handoffResultScope(ctx, input);
+        },
         resultSupervision(id) { alive(); return resultSupervision(ctx, id); },
-        hasSubagentManagement() { alive(); return Boolean(ctx.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subagent_management'").get()); },
+        hasSubagentManagement() {
+            alive();
+            return !enrolled && Boolean(getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='subagent_management'")
+                && getRow(ctx, "SELECT 1 FROM subagent_management WHERE singleton=1"));
+        },
         serverAssignmentCleanupRevision() { alive(); return serverAssignmentCleanupRevision(ctx); },
         serverAssignmentCleanup(limit, after) { alive(); return serverAssignmentCleanup(ctx, limit, after); },
         resultSupervisionChanges(after) { alive(); return resultSupervisionChanges(ctx, after); },
-        resultSupervisions(activeOnly) { alive(); return resultSupervisions(ctx, activeOnly); },
+        resultSupervisions(activeOnly, hostId) { alive(); return resultSupervisions(ctx, activeOnly, hostId); },
+        activeResultSupervisionPage(limit, after) { alive(); return activeResultSupervisionPage(ctx, limit, after); },
         handoffResultSupervision(input) { alive(); return handoffResultSupervision(ctx, input); },
         handoffResultSupervisions(input) { alive(); return handoffResultSupervisions(ctx, input); },
         recoverResultSupervision(input) { alive(); recoverResultSupervision(ctx, input); },
@@ -386,6 +581,7 @@ export function openStore(options: StoreOptions): Store {
         finishTaskCancellationIntent(input) { alive(); return finishTaskCancellationIntent(ctx, input); },
         cancellationRuntimeEpoch(instanceId) { alive(); return cancellationRuntimeEpoch(ctx, instanceId); },
         acceptAuthorizedTaskCancellation(input) { alive(); return acceptAuthorizedTaskCancellation(ctx, input); },
+        sharedCancellationOwner(operationId) { alive(); return sharedCancellationOwner(ctx, operationId); },
         admitTaskCancellation(input) { alive(); admitTaskCancellation(ctx, input); },
         authorizedTaskCancellation(credential) { alive(); return authorizedTaskCancellation(ctx, credential); },
         finishTaskCancellation(input) { alive(); return finishTaskCancellation(ctx, input); },
@@ -395,19 +591,53 @@ export function openStore(options: StoreOptions): Store {
         getAssignmentOutcome(assignmentId) { alive(); return getAssignmentOutcome(ctx, assignmentId); },
         inspectAssignmentOutcome(input) { alive(); return inspectAssignmentOutcome(ctx, input); },
         consumeAssignmentOutcome(input) { alive(); return consumeAssignmentOutcome(ctx, input); },
-        schemaVersion: SCHEMA_VERSION,
+        get schemaVersion() { return coordinationStatus().storageSchema; },
+        coordinationStatus,
+        getOperationRevision(operationId) {
+            coordinationStatus();
+            const row = getRow(ctx, `SELECT op.*, COALESCE(r.revision, 0) AS revision FROM operations op
+                LEFT JOIN coordination_operation_revisions r USING(operation_id) WHERE op.operation_id=?`, requireId("operationId", operationId));
+            return row ? { recordVersion: OPERATION_RECORD_VERSION, revision: columnNumber(row, "revision"), operation: mapOperation(row) } : null;
+        },
+        contractCoordination() { alive(); return contractCoordination(ctx, consumerId); },
         path,
         close() {
             if (closed) return;
             closed = true;
-            db.close();
+            try { if (consumerId) ctx.transaction(() => run(ctx, "DELETE FROM coordination_consumers WHERE id=?", consumerId)); }
+            finally { db.close(); }
         },
         parentRecoveryRevision(scope) { alive(); return parentRecoveryRevision(ctx, scope); },
         setParentCallbackPending(taskId, pending) { alive(); return setParentCallbackPending(ctx, taskId, pending); },
         listPendingParentCallbacks(scope, options) { alive(); return listPendingParentCallbacks(ctx, scope, options); },
+        claimSharedParentCallbacks(scope, branchIds, instance, recovery) {
+            alive();
+            if (!options.sharedBackground) throw new Error('Shared Background notification requires its private namespace');
+            return claimSharedParentCallbacks(ctx, scope, branchIds, instance, recovery);
+        },
+        receiptSharedParentCallback(scope, operationId, instance, branchIds, delivered) {
+            alive();
+            if (!options.sharedBackground) throw new Error('Shared Background notification requires its private namespace');
+            return receiptSharedParentCallback(ctx, scope, operationId, instance, branchIds, delivered);
+        },
         listRecentBackgroundTerminals(options) { alive(); return listRecentBackgroundTerminals(ctx, options); },
         seedPendingParentCallbacks(options) { alive(); return seedPendingParentCallbacks(ctx, options); },
-        backgroundRequests() { alive(); return new BackgroundRequests(ctx, alive); },
+        backgroundRequests() { alive(); return new BackgroundRequests(ctx, alive, options.sharedBackground); },
+        readEmbeddedUpgrade() {
+            coordinationStatus();
+            if (!options.sharedBackground) throw new Error('Embedded upgrade requires its private namespace');
+            return getRow(ctx, "SELECT value FROM coordinator_state WHERE key='embedded-upgrade-v1'")?.value as string | undefined;
+        },
+        replaceEmbeddedUpgrade(expected, next) {
+            return ctx.transaction(() => {
+                coordinationStatus();
+                if (!options.sharedBackground) throw new Error('Embedded upgrade requires its private namespace');
+                if (expected === undefined) {
+                    return run(ctx, "INSERT OR IGNORE INTO coordinator_state(key,value) VALUES ('embedded-upgrade-v1',?)", next) === 1;
+                }
+                return run(ctx, "UPDATE coordinator_state SET value=? WHERE key='embedded-upgrade-v1' AND value=?", next, expected) === 1;
+            });
+        },
         setUpgradeFence(epoch) { alive(); setUpgradeFence(ctx, epoch); },
         registerOperation(input) {
             alive();
@@ -466,10 +696,12 @@ export function openStore(options: StoreOptions): Store {
         },
         tryClaimDiscovery(input) {
             alive();
+            assertDiscoveryScope(input.scope);
             return writeDiscoveryClaim(ctx, input);
         },
         releaseDiscoveryClaim(input) {
             alive();
+            assertDiscoveryScope(input.scope);
             return deleteDiscoveryClaim(ctx, input);
         },
         getChangeRevision() {

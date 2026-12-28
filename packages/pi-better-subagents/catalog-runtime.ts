@@ -26,6 +26,7 @@ import { canonicalAgentId, canonicalRoleId, shortRoleName, type Diagnostic, type
 import { withAgentSessionSettings, type AgentSessionOverrides } from "./agent-session-settings.ts";
 import { currentSandboxPermissions } from "./permission-policy.ts";
 import { openSharedCatalog } from "./shared-catalog.ts";
+import type { SupervisorToolAllowlist } from "./supervisor-tool-policy.ts";
 
 export interface CatalogHost {
     cwd: string;
@@ -80,6 +81,7 @@ export interface CatalogRunRecord {
         alias?: string;
     };
     instructionMode: string;
+    toolAllowlist?: SupervisorToolAllowlist;
     source?: { scope: string; path: string; contentDigest: string; id: string };
     roleSource?: { scope: string; path: string; contentDigest: string; id: string };
     effective: {
@@ -172,16 +174,16 @@ export async function loadSharedLaunchSnapshot(host: CatalogHost): Promise<Catal
     finally { remote.close(); }
 }
 
-export async function readConsoleCatalog(host: CatalogHost) {
-    const remote = await openSharedCatalog(host.cwd,host.userRoot,"console",host.projectTrusted,undefined,undefined,true);
+export async function readConsoleCatalog(host: CatalogHost, direct = false) {
+    const remote = direct ? undefined : await openSharedCatalog(host.cwd,host.userRoot,"console",host.projectTrusted,undefined,undefined,true);
     try {
-        const snapshot = await remote.get(host.getSessionSettings?.() ?? host.sessionSettings);
+        const snapshot = remote ? await remote.get(host.getSessionSettings?.() ?? host.sessionSettings) : loadLaunchSnapshot(host);
         return [...snapshot.roles.values(), ...snapshot.agents.values()].map(entry => ({
             ...inspectCatalog(snapshot, entry.id), name:entry.id, source:entry.kind === "role" ? "Roles" : "Named Agents",
             sessionSettings:snapshot.sessionSettings?.[entry.id], savedSettings:snapshot.savedSettings?.[entry.id],
             preferenceSources:snapshot.preferenceSources?.[entry.id],
         }));
-    } finally { remote.close(); }
+    } finally { remote?.close(); }
 }
 
 export function createLaunchEnricher(pi?: unknown): LaunchEnricher {
@@ -395,6 +397,7 @@ export async function prepareCatalogJob(snapshot: CatalogSnapshot, job: CatalogJ
             ...(alias ? { alias } : {}),
         },
         instructionMode: resolved.effective.instructionMode,
+        toolAllowlist: resolved.effective.toolAllowlist,
         ...(origin(resolved.effective.source) ? { source: origin(resolved.effective.source) } : {}),
         ...(origin(resolved.effective.roleSource) ? { roleSource: origin(resolved.effective.roleSource) } : {}),
         effective: {

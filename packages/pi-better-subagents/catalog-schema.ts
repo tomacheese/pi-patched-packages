@@ -10,6 +10,7 @@
  */
 import { isAlias, isCollection, isMap, isPair, isScalar, parseDocument, stringify, type Node, type Pair } from "yaml";
 import { THINKING_LEVELS, type ThinkingLevel } from "./thinking.ts";
+import { parseSupervisorToolAllowlist, type SupervisorToolAllowlist } from "./supervisor-tool-policy.ts";
 
 export type { ThinkingLevel };
 
@@ -79,13 +80,13 @@ export const PARSER_LIMITS = {
  * runtime already uses. Tiers are catalog policy, not benchmark rankings.
  */
 export const APPROVED_ROLE_DEFAULTS = [
-    { id: "role.researcher", name: "Researcher", model: "openai/gpt-6.1-terra", effort: "medium", tier: "balanced" },
+    { id: "role.researcher", name: "Researcher", model: "openai/gpt-6.3-astra", effort: "high", tier: "frontier" },
     { id: "role.explorer", name: "Explorer", model: "openai/gpt-6-luna", effort: "medium", tier: "efficient" },
     { id: "role.product-manager", name: "Product Manager", model: "openai/gpt-6.1-sol", effort: "medium", tier: "balanced" },
     { id: "role.developer", name: "Developer", model: "openai/gpt-6.1-sol", effort: "high", tier: "balanced" },
-    { id: "role.reviewer", name: "Reviewer", model: "openai/gpt-6-astra", effort: "medium", tier: "frontier" },
-    { id: "role.architect", name: "Architect", model: "openai/gpt-6-astra", effort: "high", tier: "frontier" },
-    { id: "role.supervisor", name: "Supervisor", model: "openai/gpt-6.1-sol", effort: "medium", tier: "balanced" },
+    { id: "role.reviewer", name: "Reviewer", model: "openai/gpt-6.3-astra", effort: "medium", tier: "frontier" },
+    { id: "role.architect", name: "Architect", model: "openai/gpt-6.3-astra", effort: "high", tier: "frontier" },
+    { id: "role.supervisor", name: "Supervisor", model: "openai/gpt-6.3-astra", effort: "high", tier: "frontier" },
     { id: "role.writer", name: "Writer", model: "openai/gpt-6.1-terra", effort: "medium", tier: undefined },
 ] as const;
 
@@ -199,6 +200,7 @@ interface DefinitionBase {
 export interface RoleDefinition extends DefinitionBase {
     kind: "role";
     defaults: PortablePreferences;
+    toolAllowlist?: SupervisorToolAllowlist;
 }
 
 export interface AgentDefinition extends DefinitionBase {
@@ -246,6 +248,7 @@ const KNOWN_TOP_LEVEL = new Set([
     "overrides",
     "provenance",
     "executionRestrictions",
+    "toolAllowlist",
     "metadata",
     "extensions",
     "preservedExecutionControls",
@@ -543,6 +546,7 @@ function serializeUnchecked(definition: CatalogDefinition): string {
         mapping.defaults = preferenceMapping(definition.defaults);
     }
     if (definition.provenance) mapping.provenance = { ...definition.provenance };
+    if (definition.kind === "role" && definition.toolAllowlist !== undefined) mapping.toolAllowlist = definition.toolAllowlist;
     if (definition.executionRestrictions.length > 0) mapping.executionRestrictions = definition.executionRestrictions.map((item) => ({ ...item }));
     if (definition.metadata && Object.keys(definition.metadata).length > 0) mapping.metadata = definition.metadata;
     if (definition.extensions && Object.keys(definition.extensions).length > 0) mapping.extensions = definition.extensions;
@@ -635,6 +639,11 @@ function interpretMapping(
         preservedExecutionControls[key] = redacted[key];
         rememberRestriction(key, redacted[key], diagnostics, sourcePath, occupantId);
     }
+    const toolAllowlist = redacted.kind === "role" ? parseSupervisorToolAllowlist(redacted.toolAllowlist) : undefined;
+    if (redacted.toolAllowlist !== undefined && !toolAllowlist) {
+        preservedExecutionControls.toolAllowlist = redacted.toolAllowlist;
+        rememberRestriction("toolAllowlist", redacted.toolAllowlist, diagnostics, sourcePath, occupantId);
+    }
 
     const multi = [...MULTI_ROLE_KEYS].filter((key) => Object.prototype.hasOwnProperty.call(redacted, key));
     if (multi.length > 0 || Array.isArray(redacted.roleId)) {
@@ -720,6 +729,7 @@ function interpretMapping(
             name,
             description,
             defaults: defaults ?? {},
+            toolAllowlist,
             provenance,
             executionRestrictions: restrictions,
             metadata,

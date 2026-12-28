@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { ExecutionMode, ResolvedRuntimeMode } from "./shared-runtime-mode.ts";
 import { delegationPrompt, type DelegationMode } from "./delegation.ts";
 import { DEFAULT_TIMING_MINUTES } from "./timing.ts";
 
@@ -19,6 +20,8 @@ export interface EffectiveTimingSettings {
 }
 
 export interface EffectiveSubagentSettings {
+    executionMode?: ExecutionMode;
+    runtimeMode?: ResolvedRuntimeMode;
     revision: string;
     delegationMode: DelegationMode;
     maxConcurrent: number;
@@ -36,25 +39,29 @@ export interface EffectiveSubagentSettings {
     availableSlots: number;
 }
 
-export function effectiveSubagentSettings(
+type PromptSettings = Omit<EffectiveSubagentSettings, "runningCount" | "pendingCount" | "occupiedSlots" | "availableSlots">;
+
+export function subagentPromptSettings(
     settings: Pick<EffectiveSubagentSettings, "delegationMode" | "maxConcurrent" | "sources"> & {
         timing?: EffectiveTimingSettings;
+        executionMode?: ExecutionMode;
+        runtimeMode?: ResolvedRuntimeMode;
     },
-    runningCount: number,
-    pendingCount: number,
-): EffectiveSubagentSettings {
+): PromptSettings {
     const timing = settings.timing ?? {
         toolWaitMinutes: DEFAULT_TIMING_MINUTES.toolWait,
         stuckMinutes: DEFAULT_TIMING_MINUTES.stuck,
         sources: { toolWaitMinutes: "default" as const, stuckMinutes: "default" as const },
     };
     const revision = createHash("sha256").update(JSON.stringify([
-        settings.delegationMode, settings.maxConcurrent, settings.sources.delegationMode, settings.sources.maxConcurrent,
+        settings.executionMode ?? "auto", settings.runtimeMode, settings.delegationMode, settings.maxConcurrent, settings.sources.delegationMode, settings.sources.maxConcurrent,
         timing.toolWaitMinutes, timing.stuckMinutes, timing.sources.toolWaitMinutes, timing.sources.stuckMinutes,
     ])).digest("hex").slice(0, 12);
-    const occupiedSlots = runningCount + pendingCount;
+
     return {
         revision,
+        executionMode: settings.executionMode ?? "auto",
+        ...(settings.runtimeMode && { runtimeMode: settings.runtimeMode }),
         delegationMode: settings.delegationMode,
         maxConcurrent: settings.maxConcurrent,
         sources: settings.sources,
@@ -62,7 +69,12 @@ export function effectiveSubagentSettings(
         stuckMinutes: timing.stuckMinutes,
         timingSources: timing.sources,
         ...(timing.error ? { timingError: timing.error } : {}),
-        runningCount, pendingCount, occupiedSlots,
+    };
+}
+
+export function effectiveSubagentSettings(settings: Parameters<typeof subagentPromptSettings>[0], runningCount: number, pendingCount: number): EffectiveSubagentSettings {
+    const occupiedSlots = runningCount + pendingCount;
+    return { ...subagentPromptSettings(settings), runningCount, pendingCount, occupiedSlots,
         availableSlots: Math.max(0, settings.maxConcurrent - occupiedSlots) };
 }
 
@@ -70,7 +82,7 @@ function alertMinutes(value: number): string {
     return value === 0 ? "off" : `${value}m`;
 }
 
-export function formatSubagentSettings(settings: EffectiveSubagentSettings): string {
+export function formatSubagentSettings(settings: PromptSettings): string {
     const manual = settings.delegationMode === "manual";
     const capacity = manual
         ? "The limit is a ceiling, not a target. In manual mode it bounds only work the user or an active workflow explicitly delegates; no slot count is an invitation to launch work."
@@ -82,6 +94,9 @@ export function formatSubagentSettings(settings: EffectiveSubagentSettings): str
     // spawn anyway; live counts stay available through the subagent_settings tool.
     return [
         `Subagent settings: revision ${settings.revision}`,
+        settings.executionMode === "direct" ? "Execution: direct (live parent only). Continuation, parking and durable assignment outcomes require managed execution."
+            : settings.executionMode === "managed" ? "Execution: managed (requires the managed runtime)."
+            : "Execution: auto (managed first). Direct fallback requires a pre-submission infrastructure failure and independent Direct authorization. Direct workers require a live parent.",
         `Delegation: ${settings.delegationMode} (${settings.sources.delegationMode})`,
         `Concurrency limit: ${settings.maxConcurrent} (${settings.sources.maxConcurrent})`,
         `Timing alerts: tool wait ${alertMinutes(settings.toolWaitMinutes)} (${settings.timingSources.toolWaitMinutes}); ` +
@@ -122,7 +137,7 @@ export interface PromptSectionTarget {
  */
 const SUBAGENT_DELEGATION_NOTE = "Treat the Subagent settings block in this section as the authoritative delegation mode, cap, and timing-alert settings. Its delegation guidance replaces earlier mode-specific guidance, including guidance in a plan. Live occupancy is not pushed into context: inspect subagent_settings when it matters, and never treat the concurrency limit as a target number of agents.";
 
-export function publishSubagentSettings<T extends object>(options: T, settings: EffectiveSubagentSettings): T {
+export function publishSubagentSettings<T extends object>(options: T, settings: PromptSettings): T {
     // Note first, block last inside the section: the note introduces the block it
     // describes. Section order in the prompt is a separate concern, decided by
     // publication order, so the note never claims a position in the whole prompt.
@@ -136,10 +151,12 @@ export function subagentSettingsTool(Type: any, read: () => EffectiveSubagentSet
     return {
         name: "subagent_settings",
         label: "Subagent Settings",
-        description: "Inspect effective subagent delegation mode, concurrency limit, tool-wait and no-progress alert times, setting sources, revision, and running/reserved/available slots. Read-only; does not change settings or launch work. The limit is a ceiling, not a target.",
+        description: "Inspect effective subagent execution and delegation modes, concurrency limit, alert times, setting sources, revision, and running/reserved/available slots. The limit is a ceiling, not a target.",
         parameters: Type.Object({}),
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         outputSchema: Type.Object({
+            executionMode: Type.String(),
+            runtimeMode: Type.Optional(Type.Object({ requestedMode: Type.String(), effectiveMode: Type.String(), source: Type.String() })),
             revision: Type.String(), delegationMode: Type.String(), maxConcurrent: Type.Number({ minimum: 1, multipleOf: 1 }),
             sources: Type.Object({ delegationMode: Type.String(), maxConcurrent: Type.String() }),
             toolWaitMinutes: Type.Number({ minimum: 0 }), stuckMinutes: Type.Number({ minimum: 0 }),
@@ -164,21 +181,19 @@ export interface BeforeAgentStartEvent {
 /**
  * Deliver the policy and the settings on both kinds of host.
  *
- * pi before 0.84.4+ renders no custom sections, so publishing alone would
- * deliver nothing on a host this package still declares support for. There the
- * guidance is appended as text, which is what those hosts did before sections.
+ * When the event omits the section map, append the same guidance as text.
  */
-export function deliverSubagentPrompt(event: BeforeAgentStartEvent, settings: EffectiveSubagentSettings): { systemPrompt: string } | undefined {
+export function deliverSubagentPrompt(event: BeforeAgentStartEvent, settings: PromptSettings, executionPolicy = EXECUTION_POLICY_TEXT): { systemPrompt: string } | undefined {
     if (!supportsPromptSections(event.systemPromptOptions)) {
         // Both packages carry this policy, so appending blindly would print it
         // once per publisher; keep the text path idempotent as it used to be.
-        const policy = event.systemPrompt.includes(EXECUTION_POLICY_TEXT) ? "" : `${EXECUTION_POLICY_TEXT}\n\n`;
+        const policy = event.systemPrompt.includes(executionPolicy) ? "" : `${executionPolicy}\n\n`;
         const block = `${SUBAGENT_DELEGATION_NOTE}\n\n${formatSubagentSettings(settings)}`;
         const guidance = event.systemPrompt.includes(block) ? "" : block;
         return { systemPrompt: `${event.systemPrompt}\n\n${policy}${guidance}` };
     }
     const options = event.systemPromptOptions as PromptSectionTarget;
-    publishExecutionPolicy(options);
+    publishExecutionPolicy(options, executionPolicy);
     publishSubagentSettings(options, settings);
     return undefined;
 }

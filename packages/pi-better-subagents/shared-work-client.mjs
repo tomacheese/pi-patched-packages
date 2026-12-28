@@ -1,8 +1,21 @@
 import { existsSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { connect } from "node:net";
+import { connectRuntimeSocket } from "./shared-windows-native.mjs";
+import { posix, resolve } from "node:path";
+import { userInfo } from "node:os";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
+
+export function socketPathFor(serverDir, platform = process.platform) {
+    if (platform === "win32") {
+        const hash = createHash("sha256").update(userInfo().homedir.toLowerCase()).update("\0").update(resolve(serverDir).toLowerCase()).digest("hex");
+        return `\\\\.\\pipe\\pi-better-server-${hash}`;
+    }
+    const path = posix.join(serverDir, "pi-server.sock");
+    if (Buffer.byteLength(path) > 103) throw new Error(`Socket path is too long for a unix socket (${Buffer.byteLength(path)} > 103 bytes): ${path}. Set PI_SERVER_DIR to a shorter directory.`);
+    return path;
+}
 
 /** A persisted session can own work even when its selected branch is empty. */
 export function shouldRestoreWorkObservation(event, session) {
@@ -21,6 +34,7 @@ function unknownLaunchReceipt(cause) {
 /** SDK-free observation stream. Cached snapshots are the only synchronous read API. */
 export class WorkClient {
     lastSubscriptionTrace;
+    lastSnapshotTrace;
     socket;
     snapshot;
     pending = new Map();
@@ -35,10 +49,14 @@ export class WorkClient {
     recoveryAgain = false;
     recoveryDelay = 100;
     scopeGeneration = 0;
+    requestedGeneration = 0;
+    pendingSubscriptions = new Set();
+    initialSubscription;
     snapshotGeneration = 0;
 
     constructor(socketPath, agentDir, requiredCapabilities = []) {
-        this.socket = typeof socketPath === "string" ? connect(socketPath) : socketPath;
+        const openSocket = process.platform === "win32" ? connectRuntimeSocket : connect;
+        this.socket = typeof socketPath === "string" ? openSocket(socketPath) : socketPath;
         this.socket.setEncoding("utf8");
         this.socket.on("data", chunk => {
             this.buffer += chunk;
@@ -71,37 +89,58 @@ export class WorkClient {
         this.ready = this.request("hello", { protocolVersion: 1, runtimeRoot: agentDir, requiredCapabilities: ["runtime-state-v1", "runtime-subscriptions-v1", ...requiredCapabilities] })
             .then(async hello => { if (typeof socketPath === "string" && hello.capabilities?.includes("runtime-client-retention-v1")) await this.request("runtime_register_client", { clientId: `work-${process.pid}` }); return hello; });
     }
-    request(type, params = {}) {
+    request(type, params = {}, { trackLaunchOutcome = false } = {}) {
         if (this.closed) return Promise.reject(new Error("runtime-unavailable: disconnected; resync required"));
         if (this.pending.size >= 32) return Promise.reject(new Error("runtime-unhealthy: too many in-flight queries"));
-        const trace = type === "runtime_subscribe" ? { id: `sub-${randomUUID()}`, sentAt: Date.now() } : undefined;
-        if (trace) this.lastSubscriptionTrace = trace;
+        const snapshotRead = type === "runtime_get_snapshot";
+        const tracePrefix = snapshotRead ? "snap" : type === "runtime_subscribe" ? "sub" : undefined;
+        const trace = tracePrefix ? { id: `${tracePrefix}-${randomUUID()}`, sentAt: Date.now() } : undefined;
+        if (snapshotRead) this.lastSnapshotTrace = trace;
+        else if (trace) this.lastSubscriptionTrace = trace;
         const id = trace?.id ?? `work-${++this.sequence}`;
         return new Promise((resolve, reject) => {
             // The host rechecks the caller's grant between workers and replies after batch admission.
-            const launch = type === "runtime_launch_subagent";
-            const rejectPending = launch ? error => reject(unknownLaunchReceipt(error)) : reject;
+            const subagentLaunch = type === "runtime_launch_subagent";
+            const rejectPending = subagentLaunch || trackLaunchOutcome ? error => reject(unknownLaunchReceipt(error)) : reject;
             const timer = setTimeout(() => {
                 this.pending.delete(id);
                 if (trace) trace.timedOutAt = Date.now();
-                rejectPending(new Error(`runtime-unhealthy: ${type} timed out${trace ? ` (${trace.id})` : ""}`));
-            }, launch ? 120_000 : 5000);
+                const error = new Error(`runtime-unhealthy: ${type} timed out${trace ? ` (${trace.id})` : ""}`);
+                rejectPending(snapshotRead ? Object.assign(error, { snapshotTrace: trace }) : error);
+                // Replay the initial scope until acknowledged, then the last accepted scope.
+                // A recovery request already retries timeouts with backoff.
+                if (type === "runtime_subscribe" && params.subscriptionGeneration > this.scopeGeneration &&
+                    (this.scopeGeneration > 0 || (params === this.initialSubscription && !this.recoveryActive))) {
+                    this.scheduleRecovery();
+                    this.degrade("runtime-unhealthy: subscription receipt timed out, resync required");
+                }
+            }, subagentLaunch ? 120_000 : 5000);
             this.pending.set(id, { resolve: value => {
                 if (trace) trace.receivedAt = Date.now();
                 // Apply subscription receipts in wire order, including events in the same socket chunk.
                 try {
-                    if (type === "runtime_subscribe" && Number.isSafeInteger(params.subscriptionGeneration))
+                    if (type === "runtime_subscribe" && Number.isSafeInteger(params.subscriptionGeneration)) {
+                        // Keep the previous observer live until the server accepts its replacement.
+                        if (!this.closed && params.subscriptionGeneration > this.scopeGeneration) {
+                            this.scopeGeneration = params.subscriptionGeneration;
+                            this.scope = params.scope;
+                            this.initialSubscription = undefined;
+                            clearTimeout(this.recoveryTimer); this.recoveryTimer = undefined;
+                            this.recoveryAgain = false; this.recoveryDelay = 100;
+                        }
                         this.accept(value, undefined, params.subscriptionGeneration);
+                    }
                     resolve(value);
                 } catch (error) { reject(error); }
             }, reject: error => {
                 if (trace) trace.receivedAt = Date.now();
-                reject(error);
+                reject(snapshotRead ? Object.assign(error, { snapshotTrace: trace }) : error);
             }, rejectPending, timer });
             this.socket.write(JSON.stringify({ id, type, ...params }) + "\n");
         });
     }
     onChange(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
+    unref() { this.socket.unref?.(); }
     onCatalog(listener) { this.catalogListeners.add(listener); return () => this.catalogListeners.delete(listener); }
     notify() { for (const listener of this.listeners) listener(this.snapshot); }
     degrade(reason) {
@@ -135,8 +174,9 @@ export class WorkClient {
         this.recoveryTimer.unref?.();
     }
     async recover() {
-        const generation = this.scopeGeneration;
         this.recoveryActive = true;
+        while (this.pendingSubscriptions.size) await Promise.allSettled(this.pendingSubscriptions);
+        const generation = this.scopeGeneration;
         let retry = false;
         try { await this.resync(); this.recoveryDelay = 100; }
         catch (error) {
@@ -156,13 +196,18 @@ export class WorkClient {
     }
     async subscribe(scope) {
         await this.ready;
-        const generation = ++this.scopeGeneration;
-        clearTimeout(this.recoveryTimer); this.recoveryTimer = undefined;
-        this.recoveryAgain = false; this.recoveryDelay = 100;
-        this.scope = scope;
-        return this.request("runtime_subscribe", { scope, subscriptionGeneration: generation });
+        const params = { scope, subscriptionGeneration: ++this.requestedGeneration };
+        // Until the first receipt, a replacement read worker has no accepted scope to replay.
+        if (!this.scopeGeneration) this.initialSubscription = params;
+        const request = this.request("runtime_subscribe", params);
+        this.pendingSubscriptions.add(request);
+        try { return await request; }
+        finally { this.pendingSubscriptions.delete(request); }
     }
     async resync() {
+        // The server replaces its observer in wire order, even for an older generation.
+        while (this.pendingSubscriptions.size) await Promise.allSettled(this.pendingSubscriptions);
+        if (this.initialSubscription) return this.request("runtime_subscribe", this.initialSubscription);
         const generation = this.scopeGeneration;
         return this.request("runtime_subscribe", { scope: this.scope, subscriptionGeneration: generation,
             sinceSeq: this.snapshotGeneration === generation ? this.snapshot?.seq : undefined, instanceId: this.snapshot?.instanceId });
@@ -210,7 +255,11 @@ export async function connectWorkClient(socketPath, agentDir, capabilities = [],
         const client = new WorkClient(socketPath, agentDir, capabilities);
         const abort = () => client.close();
         options.signal?.addEventListener("abort", abort, { once: true });
-        const timer = setTimeout(() => client.close(), remaining());
+        let deadlineExpired = false;
+        const timer = setTimeout(() => {
+            deadlineExpired = true;
+            client.close();
+        }, remaining());
         try {
             await client.ready;
             options.signal?.throwIfAborted();
@@ -220,6 +269,7 @@ export async function connectWorkClient(socketPath, agentDir, capabilities = [],
             options.signal?.throwIfAborted();
             lastError = error;
             if (recoveryError) throw recoveryError;
+            if (deadlineExpired) break;
             if (!["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE"].includes(error?.code)
                 && !/runtime-unavailable: (?:disconnected|server closed)/.test(String(error))) throw error;
         } finally {
@@ -253,6 +303,9 @@ export async function connectWorkClient(socketPath, agentDir, capabilities = [],
         await delay(Math.min(backoff, remaining()), undefined, { signal: options.signal });
         backoff = Math.min(1000, backoff * 2);
     }
+    // A delayed retry can skip the connection catch after recovery has settled.
+    options.signal?.throwIfAborted();
+    if (recoveryError) throw recoveryError;
     throw new Error("runtime-unavailable: reconnect deadline exceeded; task state is unknown, retry after recovery", { cause: lastError });
     } finally {
         const remainingDemand = connectionDemands.get(key) - 1;

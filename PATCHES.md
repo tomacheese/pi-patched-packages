@@ -34,7 +34,7 @@ Upstream packages with the local patches applied (see `patches/` on `master`).
 
 ## pi-better-subagents
 
-- upstream: 0.41.0
+- upstream: 0.50.0
 - patch: 0001-permission-hold-reported-failures.patch sha256:5d8c10e1cc217a715d2ba334bcb9a66593b170e4bf7a4de66a4cba0e4829ecd6
 - patch: 0003-readable-bash-failure-summary.patch sha256:85183521283c57b0ce03a7a80cb484b9b265fcb5401152cc71904ea79df09b8f
 - patch: 0004-count-fix-loop-failures-per-edit-epoch.patch sha256:1c2ee7e2302255f8ad29970583c17cce6bc9c43c57102d1569647f33b97c9e69
@@ -44,7 +44,7 @@ Upstream packages with the local patches applied (see `patches/` on `master`).
 - file: finalization.ts sha256:2675b78cda7f7b1a9f714fca7420433194b2d461552f5089a1a974aab3034097
 - file: incident-model.ts sha256:bfaf78428d2a7cec3a4523568c5057f8d2fe3fa265fbbd880b0f9a7e339ddc5e
 - file: shared-failure-observations.ts sha256:7cdac22f339658f3e4fc4b3d0be4f8c5453f11ff7b74c91e0d3991c030384459
-- file: tools.ts sha256:d93a55a95ccdd9b7354a4b1047933bd1b58ccd1a647c9a933dcd8eefd318d909
+- file: tools.ts sha256:561b1af1181a927ace68152fc1d239f4499c0919b30ace50afbba6a7411ebaf7
 
 ## pi-loop-monitor
 

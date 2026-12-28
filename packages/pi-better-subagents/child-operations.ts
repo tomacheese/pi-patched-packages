@@ -16,8 +16,10 @@
  */
 import { randomBytes } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
+import { connectRuntimeSocket } from "./shared-windows-native.mjs";
 import { connect, type Socket } from "node:net";
 import * as piSdk from "@earendil-works/pi-coding-agent";
+import { MIN_PI_SDK_VERSION, supportsPiSdkVersion } from "./pi-sdk-floor.mjs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { captureParkCheckpoint, type ParkCheckpoint } from "./park-checkpoint.ts";
 import { supportsPromptSections } from "./shared-execution-policy.ts";
@@ -85,25 +87,18 @@ const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/;
 /** Namespace access keeps an older SDK without a VERSION export from failing at import time. */
 const PI_CODING_AGENT_VERSION = (piSdk as { VERSION?: string }).VERSION;
 
-/** First SDK line with the public `terminate` tool-result boundary used for parking. */
-export const MIN_PARKING_SDK_VERSION = "0.82.1";
+/** Minimum supported SDK for the public `terminate` tool-result boundary used for parking. */
+export const MIN_PARKING_SDK_VERSION = MIN_PI_SDK_VERSION;
 
 export function supportsParkingBoundary(version: string | undefined = PI_CODING_AGENT_VERSION): boolean {
-    if (typeof version !== "string") return false;
-    const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
-    if (!match) return false;
-    const [major, minor, patch] = match.slice(1).map(Number);
-    const minimum = [0, 82, 1];
-    for (let index = 0; index < minimum.length; index += 1) {
-        const actual = [major, minor, patch][index]!;
-        if (actual > minimum[index]!) return true;
-        if (actual < minimum[index]!) return false;
-    }
-    return true;
+    return supportsPiSdkVersion(version);
 }
 
 /** Reads the parent-provided child environment without touching any other session source. */
 export function readChildOperationBridgeConfig(env: NodeJS.ProcessEnv = process.env): ChildOperationBridgeConfigResult {
+    if (env[OPERATIONS_ENABLED_ENV] === "direct") {
+        return { status: "disabled", reason: "Direct Subagents cannot use the worker operation bridge. Ask the owning foreground session to run ordinary background tasks, or use Managed Subagents and Background Tasks for supervised operations and durable waits." };
+    }
     const required = [
         OPERATIONS_ENDPOINT_ENV,
         OPERATIONS_TOKEN_ENV,
@@ -324,8 +319,8 @@ export function createOperationBridgeClient(
         }
         if (connectPromise) return connectPromise;
         connectPromise = new Promise<Socket>((resolveConnect, rejectConnect) => {
-            const next = endpoint.kind === "unix"
-                ? connect({ path: endpoint.path })
+            const next = endpoint.kind !== "tcp"
+                ? connectRuntimeSocket(endpoint.path)
                 : connect({ host: endpoint.host, port: endpoint.port });
             let settled = false;
             const fail = (message: string) => {
@@ -925,6 +920,11 @@ export function installChildOperationBridge(
     });
 
     pi.on("before_agent_start", (event, ctx) => {
+        if (state.status === "disabled" && env[OPERATIONS_ENABLED_ENV] === "direct" && state.lastError) {
+            if (!supportsPromptSections(event.systemPromptOptions)) return { systemPrompt: `${event.systemPrompt}\n\n${state.lastError}` };
+            event.systemPromptOptions.sections.worker_operations = state.lastError;
+            return;
+        }
         if (!state.descriptor?.capabilities.reportAssignment) return;
         const instruction = `Assignment completion: call report_assignment_result before returning. Evidence sources must resolve inside this assigned workspace: ${JSON.stringify(ctx.cwd)}. A sibling output directory is outside that boundary; use an existing workspace file or place the reportable artifact inside the workspace. Use offset and max_bytes for evidence larger than 65536 bytes. Continue remaining local work within the existing deadline, or report a concrete blocker; do not infer a tool-call budget from the number of calls you have made.`;
         if (!supportsPromptSections(event.systemPromptOptions)) return { systemPrompt: `${event.systemPrompt}\n\n${instruction}` };

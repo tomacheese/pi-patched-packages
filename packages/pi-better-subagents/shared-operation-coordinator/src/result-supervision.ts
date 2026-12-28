@@ -1,6 +1,6 @@
 // Generated from packages/operation-coordinator/src/result-supervision.ts. Do not edit directly.
 import { isDeepStrictEqual } from "node:util";
-import { getRow, run, type StoreContext } from "./sqlite.ts";
+import { getRow, run, type StatementLike, type StoreContext } from "./sqlite.ts";
 import { getOperation, recordSupervision, recordTerminalOutcome } from "./operations.ts";
 import { mapOperation } from "./rows.ts";
 import { requireCounter, requireId, requirePath } from "./validate.ts";
@@ -31,9 +31,32 @@ export interface ResultSupervision {
     capability?: { adapter: string; captured: unknown; current: unknown };
 }
 
-export function resultSupervisions(ctx: StoreContext, activeOnly = false): ResultSupervision[] {
+const activePages = new WeakMap<StoreContext, StatementLike>();
+
+export function activeResultSupervisionPage(ctx: StoreContext, limit: number, after = 0) {
+    // Page the running index before looking up grants. Rows without grants still
+    // advance the cursor, so pending admissions cannot starve later recovery.
+    const pageSize = Math.min(128, requireCounter("limit", limit));
+    let statement = activePages.get(ctx);
+    if (!statement) {
+        statement = ctx.db.prepare(`WITH page AS MATERIALIZED (
+            SELECT rowid, operation_id, task_id FROM operations INDEXED BY operations_phase
+            WHERE phase = 'running' AND rowid > ? ORDER BY rowid LIMIT ?
+        ) SELECT p.rowid, p.task_id, s.value FROM page p
+          LEFT JOIN coordinator_state s ON s.key = ? || p.operation_id ORDER BY p.rowid`);
+        activePages.set(ctx, statement);
+    }
+    const rows = statement.all(requireCounter("after", after), pageSize, PREFIX);
+    return {
+        grants: rows.flatMap(row => row.value === null ? [] : [{ taskId: String(row.task_id), grant: JSON.parse(String(row.value)) as ResultSupervision }]),
+        next: rows.length === pageSize ? Number(rows.at(-1)?.rowid ?? 0) : 0,
+    };
+}
+
+export function resultSupervisions(ctx: StoreContext, activeOnly = false, hostId?: string): ResultSupervision[] {
     const rows = activeOnly
-        ? ctx.db.prepare("SELECT s.value FROM operations o JOIN coordinator_state s ON s.key = ? || o.operation_id WHERE o.phase = 'running'").all(PREFIX)
+        ? ctx.db.prepare(`SELECT s.value FROM operations o JOIN coordinator_state s ON s.key = ? || o.operation_id
+            WHERE o.phase = 'running'${hostId === undefined ? "" : " AND o.supervision_host_id = ?"}`).all(PREFIX, ...(hostId === undefined ? [] : [hostId]))
         : ctx.db.prepare("SELECT value FROM coordinator_state WHERE key LIKE ?").all(`${PREFIX}%`);
     return rows
         .map(row => JSON.parse(String(row.value)));
@@ -131,10 +154,12 @@ export function handoffResultScope(ctx: StoreContext, input: {
 }
 
 /** Called by the singleton server after proving the preceding server has exited. */
-export function recoverResultSupervision(ctx: StoreContext, input: ResultSupervision): void {
+export function recoverResultSupervision(ctx: StoreContext, input: ResultSupervision & { expectedEpoch?: string }): void {
     ctx.transaction(() => {
         const previous = resultSupervision(ctx, input.operationId);
-        if (!previous || previous.launchToken !== input.launchToken || previous.directory !== input.directory
+        const { expectedEpoch, ...grant } = input;
+        if (!previous || expectedEpoch !== undefined && previous.epoch !== expectedEpoch
+            || previous.launchToken !== input.launchToken || previous.directory !== input.directory
             || previous.authorityRef !== input.authorityRef || JSON.stringify(previous.owner) !== JSON.stringify(input.owner)
             || JSON.stringify(previous.capability) !== JSON.stringify(input.capability)) {
             throw new Error("supervision-conflict: execution or captured authority changed");
@@ -143,14 +168,16 @@ export function recoverResultSupervision(ctx: StoreContext, input: ResultSupervi
         if (operation.terminalRevision > 0) return;
         recordSupervision(ctx, { operationId: input.operationId, owner: operation.owner,
             expectedHostId: previous.hostId, supervision: { hostId: input.hostId }, health: "active" });
-        run(ctx, "UPDATE coordinator_state SET value = ? WHERE key = ?", JSON.stringify(input), PREFIX + input.operationId);
+        run(ctx, "UPDATE coordinator_state SET value = ? WHERE key = ?", JSON.stringify(grant), PREFIX + input.operationId);
     });
 }
 
 export function publishSupervisedResult(ctx: StoreContext, input: {
     operationId: string; epoch: string; publication: RecordTerminalOutcomeInput;
+    recovery?: ResultSupervision & { expectedEpoch: string };
 }) {
     return ctx.transaction(() => {
+        if (input.recovery) recoverResultSupervision(ctx, input.recovery);
         const grant = resultSupervision(ctx, input.operationId);
         const operation = getOperation(ctx, input.operationId);
         if (!grant || grant.epoch !== input.epoch || operation?.supervision?.hostId !== grant.hostId

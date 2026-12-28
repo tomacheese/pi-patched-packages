@@ -8,7 +8,8 @@ import {
   type HarnessSettingsSeams,
 } from "./shared-harness-settings.ts";
 
-export type CallbackSource = "subagent" | "background-task";
+// Embedded completion batches already use the plural source in text and keys.
+export type CallbackSource = "subagent" | "subagents" | "background-task";
 export type CallbackDetailTool = "subagent_result" | "bg_task_status";
 export type CallbackDeliveryMode = "hold" | "steer";
 
@@ -152,6 +153,8 @@ export interface CallbackBatchEvent {
    */
   omittedIncidents?: number;
   isDelivered?: () => boolean;
+  /** Fence durable deliveries immediately before the first handoff. */
+  claimDelivery?: () => boolean;
   getSuppressionReason?: () => string | undefined;
   onDelivered?: (at: number) => void;
   onSuppressed?: (reason: string, at: number) => void;
@@ -195,6 +198,7 @@ export interface CallbackBatcherOptions {
 
 export interface CallbackBatcher {
   enqueue(event: CallbackBatchEvent): boolean;
+  withdraw?(event: CallbackBatchEvent): void;
   flush(): Promise<boolean>;
   /** Refresh the API wrapper after reload without losing handoff receipts. */
   setHost(host: CallbackBatchHost): void;
@@ -559,6 +563,19 @@ export function formatCallbackBatch(
   return packCallbackBatch(events, options).text;
 }
 
+export function createCallbackRunBoundary() {
+  const activeTools = new Set<string>();
+  let running = false;
+  return {
+    setForegroundRunning(value: boolean) { running = value; },
+    reset() { running = false; activeTools.clear(); },
+    canSteer: () => running && activeTools.size === 0,
+    toolStarted: (id: string) => { activeTools.add(id); },
+    toolEnded: (id: string) => activeTools.delete(id),
+    hasActiveTools: () => activeTools.size > 0,
+  };
+}
+
 export function createCallbackBatcher(
   host: CallbackBatchHost,
   options: CallbackBatcherOptions = {},
@@ -572,7 +589,7 @@ export function createCallbackBatcher(
   const urgentInFlight = new Set<string>();
   const urgentSettlements = new Set<Promise<boolean>>();
   const handedOff = new Map<string, number>();
-  const activeTools = new Set<string>();
+  const boundary = createCallbackRunBoundary();
   let sequence = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let flushPromise: Promise<boolean> | undefined;
@@ -580,14 +597,13 @@ export function createCallbackBatcher(
   let gated = options.isAvailable !== undefined;
   let awaitingRun = false;
   let cancelled = false;
-  let foregroundRunning = false;
 
   const deliveryMode = (): "followUp" | "steer" | undefined => {
     if (cancelled) return undefined;
     try {
       if (!isAvailable()) {
         awaitingRun = false;
-        return whileBusy === "steer" && foregroundRunning && activeTools.size === 0 ? "steer" : undefined;
+        return whileBusy === "steer" && boundary.canSteer() ? "steer" : undefined;
       }
       return !awaitingRun ? "followUp" : undefined;
     } catch { return undefined; }
@@ -667,10 +683,25 @@ export function createCallbackBatcher(
       return !deferred;
     }
 
-    const packed = packCallbackBatch(deliverable.map(([, item]) => item.event), { maxBytes });
+    let packed = packCallbackBatch(deliverable.map(([, item]) => item.event), { maxBytes });
     const representedSet = new Set(packed.represented);
-    const representedItems = deliverable.filter(([, item]) => representedSet.has(item.event));
+    const representedItems = deliverable.filter(([key, item]) => {
+      if (!representedSet.has(item.event)) return false;
+      if (!item.event.claimDelivery) return true;
+      try { if (item.event.claimDelivery()) return true; }
+      catch { pending.set(key, item); deferred = true; }
+      inFlight.delete(key);
+      return false;
+    });
     const overflowItems = deliverable.filter(([, item]) => !representedSet.has(item.event));
+    if (representedItems.length !== representedSet.size) {
+      packed = packCallbackBatch(representedItems.map(([, item]) => item.event), { maxBytes });
+    }
+    if (!representedItems.length) {
+      for (const [key, item] of overflowItems) { pending.set(key, item); inFlight.delete(key); }
+      if (pending.size) schedule(retryMs);
+      return false;
+    }
 
     const receiptDetails = { completionEventIds: representedItems.map(([, item]) => item.event.receiptId).filter((id): id is string => Boolean(id)) };
     try {
@@ -692,7 +723,7 @@ export function createCallbackBatcher(
       receiptDetails.completionEventIds.length = 0;
       awaitingRun = false;
       for (const [key] of deliverable) inFlight.delete(key);
-      const retryItems = [...deliverable, ...pending.entries()]
+      const retryItems = [...representedItems, ...overflowItems, ...pending.entries()]
         .sort((a, b) => a[1].sequence - b[1].sequence);
       pending.clear();
       for (const [key, item] of retryItems) {
@@ -771,6 +802,12 @@ export function createCallbackBatcher(
 
   const api: CallbackBatcher = {
     enqueue,
+    withdraw(event) {
+      const key = completionKey(event);
+      if (pending.get(key)?.event !== event) return;
+      pending.delete(key);
+      if (pending.size === 0) cancelTimer();
+    },
     flush,
     setHost(next) { host = next; },
     setAvailability(check) {
@@ -788,16 +825,16 @@ export function createCallbackBatcher(
       schedule(windowMs);
     },
     setForegroundRunning(running) {
-      foregroundRunning = running;
+      boundary.setForegroundRunning(running);
       cancelTimer();
       schedule(windowMs);
     },
     toolStarted(toolCallId) {
-      activeTools.add(toolCallId);
+      boundary.toolStarted(toolCallId);
     },
     async toolEnded(toolCallId) {
-      const ended = activeTools.delete(toolCallId);
-      if (activeTools.size > 0 || whileBusy !== "steer" || cancelled) return false;
+      const ended = boundary.toolEnded(toolCallId);
+      if (boundary.hasActiveTools() || whileBusy !== "steer" || cancelled) return false;
       if (!ended) return flushPromise ?? false;
       // A timer may still be completing a deferred flush. Recheck after it so
       // the tool boundary cannot lose the pending batch to that older attempt.
@@ -813,8 +850,7 @@ export function createCallbackBatcher(
       cancelTimer();
       pending.clear();
       awaitingRun = false;
-      activeTools.clear();
-      foregroundRunning = false;
+      boundary.reset();
       cancelled = true;
     },
     pendingCount() {

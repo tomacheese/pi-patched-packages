@@ -26,6 +26,7 @@ import { createRequire } from "node:module";
 import { readFile, readdir } from "node:fs/promises";
 import { setImmediate as yieldToIO } from "node:timers/promises";
 import { tmpdir } from "node:os";
+import { directStorage, sharedSubagentStorage, sharedTaskWorkspaceRoot } from "./session-store.ts";
 import { basename, dirname, join } from "node:path";
 import { processExists } from "./spawn.ts";
 import type { LifecycleClassification } from "./lifecycle.ts";
@@ -154,6 +155,7 @@ export interface LaunchRecipe {
 }
 
 export interface RunMeta {
+    purpose?: "supervision";
     outcomeSupport?: { version: 1; available: boolean; reason?: string };
     assignment?: import("./assignment-outcomes.ts").AssignmentBinding;
     id: string;
@@ -252,6 +254,7 @@ export interface RunMeta {
     management?: { root: string; instance: string; epoch: number };
     /** Foreground session that is allowed to receive unsolicited callbacks. */
     callbackOrigin?: RunCallbackOrigin;
+    supervision?: { workspace: string; sessionId: string; branchId: string };
     /** Durable ordinary-completion callback recovery and successful-handoff markers. */
     completionCallbackPendingAt?: number;
     completionCallbackSentAt?: number;
@@ -310,6 +313,10 @@ export interface RunMeta {
 
 /** Root of the VOLATILE runtime registry, deliberately OUTSIDE any repo. */
 export function baseDir(): string {
+    const direct = directStorage.getStore();
+    if (direct) return direct;
+    const shared = sharedSubagentStorage.getStore();
+    if (shared) return join(shared, "subagents");
     return join(realpathSync(tmpdir()), "pi-better-subagents");
 }
 /**
@@ -324,6 +331,8 @@ export function sessionsDir(): string {
 }
 export function taskWorkspaceDir(id: string): string {
     if (!/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(id)) throw new Error("Invalid task workspace run ID.");
+    const shared = sharedSubagentStorage.getStore();
+    if (shared) return join(sharedTaskWorkspaceRoot(shared), id);
     return join(realpathSync(tmpdir()), "pi-better-subagent-workspaces", id);
 }
 
@@ -1209,6 +1218,8 @@ export function setMetaWriteBarrierForTests(barrier: (() => void) | undefined): 
 // cross-process index changes before any cached IDs are reused.
 const indexIdsCache = new Map<string, { ids: Set<string>; signature: string }>();
 const initializedIndexes = new Set<string>();
+// Keep failed foreground index writes discoverable without a shutdown sweep.
+const unindexedChildren = new Map<string, string>();
 const metaChangedListeners = new Set<(meta?: RunMeta) => void>();
 const registryIo = { fullDirectoryReads: 0, indexDirectoryReads: 0, metadataFileReads: 0, indexRevisionChecks: 0 };
 
@@ -1288,7 +1299,13 @@ export function writeMeta(meta: RunMeta, options: {
     /** Build a field update from current metadata under the existing run lock. */
     patch?: (current: Readonly<RunMeta>) => Partial<RunMeta> | undefined;
 } = {}): RunMeta | undefined {
-    if (options.patch && !readMeta(meta.id)) return;
+    if (options.patch) {
+        const current = readMeta(meta.id);
+        if (!current) return;
+        // An empty lock directory shadows a reclaimed archive. Only create it
+        // for a proposed change, then recheck the patch under the run lock.
+        if (!existsSync(runDir(meta.id)) && !options.patch(current)) return;
+    }
     mkdirSync(runDir(meta.id), { recursive: true });
     let written = false;
     withRunMetaLock(meta.id, (owns) => {
@@ -1334,6 +1351,7 @@ export function onMetaChanged(listener: (meta?: RunMeta) => void): () => void {
 
 /** Drop volatile state in the process observing a committed cleanup. */
 export function notifyRunRemoved(id: string, meta = metaCache.get(id)): void {
+    unindexedChildren.delete(id);
     metaCache.delete(id);
     for (const listener of metaChangedListeners) {
         try { listener(meta); } catch { /* best effort */ }
@@ -1395,7 +1413,10 @@ export function removeMetaArtifacts(meta: RunMeta, options: RemoveMetaArtifactsO
         if (assignmentRetainsEvidence(meta)) throw new Error("Assignment outcome or uncertain writer still retains this run's evidence.");
         const scratch = meta.taskRuntime && meta.taskScratch && dirname(meta.taskScratch) === realpathSync(tmpdir()) &&
             /^pi-task-scratch-[a-z0-9]{6}$/i.test(basename(meta.taskScratch)) ? meta.taskScratch : undefined;
-        if (meta.timing?.stopReason || meta.recipe?.workspace || scratch) retainResult(meta, logPathFor(meta.id), scratch);
+        // The runtime reads supervision outcomes by run ID after retirement, even without a timing stop or owned workspace.
+        if (meta.purpose === "supervision" || meta.timing?.stopReason || meta.recipe?.workspace || scratch) {
+            retainResult(meta, logPathFor(meta.id), scratch);
+        }
         const workspace = meta.recipe?.workspace;
         if (workspace) reclaimWorkspace(workspace, meta.id);
         recordArchiveStatusTombstone(meta);
@@ -1732,6 +1753,16 @@ export function listMetasForParent(parentPid: number): RunMeta[] {
     return readIndexedMetas(directory).filter((meta) => meta.spawnPid === parentPid);
 }
 
+/** Shutdown must not migrate old registries or mark a partial index complete. */
+export function shutdownChildIds(): Set<string> {
+    const root = baseDir();
+    const ids = new Set(readIndexIds(join(root, "by-parent-active", String(process.pid))));
+    for (const [id, directory] of unindexedChildren) {
+        if (directory === root) ids.add(id);
+    }
+    return ids;
+}
+
 export function listActiveMetasForParent(parentPid: number): RunMeta[] {
     const directory = join(baseDir(), "by-parent-active", String(parentPid));
     ensureActiveParentIndex(directory, parentPid);
@@ -1760,11 +1791,18 @@ function readIndexedMetas(directory: string): RunMeta[] {
 
 function indexMeta(meta: RunMeta): void {
     try {
-        writeIndexEntry(join(baseDir(), "by-parent", String(meta.spawnPid)), meta.id);
-        const activeDirectory = join(baseDir(), "by-parent-active", String(meta.spawnPid));
+        const root = baseDir();
+        if (meta.spawnPid === process.pid && isActiveStatus(meta.status) && !meta.management) {
+            unindexedChildren.set(meta.id, root);
+        } else {
+            unindexedChildren.delete(meta.id);
+        }
+        writeIndexEntry(join(root, "by-parent", String(meta.spawnPid)), meta.id);
+        const activeDirectory = join(root, "by-parent-active", String(meta.spawnPid));
         if (isActiveStatus(meta.status)) writeIndexEntry(activeDirectory, meta.id);
         else removeIndexEntry(activeDirectory, meta.id);
-        writeIndexEntry(join(baseDir(), "by-origin", originKey(originOf(meta))), meta.id);
+        unindexedChildren.delete(meta.id);
+        writeIndexEntry(join(root, "by-origin", originKey(originOf(meta))), meta.id);
     } catch {
         // Indexes are accelerators; meta.json remains authoritative.
     }
@@ -1852,10 +1890,16 @@ function ensureActiveParentIndex(directory: string, parentPid: number): void {
         initializedIndexes.add(directory);
         return;
     } catch {
-        // Build the active set from the already owner-scoped parent index.
+        // Older registries may have live children without an active index.
     }
     indexIdsCache.delete(directory);
-    const active = listMetasForParent(parentPid).filter((meta) => isActiveStatus(meta.status));
+    // Durable attempt archives contain only completions. A new parent PID
+    // must not backfill its entire historical index just to find live work.
+    const parentDirectory = join(baseDir(), "by-parent", String(parentPid));
+    const candidates = existsSync(join(parentDirectory, ".initialized"))
+        ? readIndexedMetas(parentDirectory)
+        : listMetas({ includeArchived: false });
+    const active = candidates.filter((meta) => meta.spawnPid === parentPid && isActiveStatus(meta.status));
     mkdirSync(directory, { recursive: true });
     for (const meta of active) writeIndexEntry(directory, meta.id);
     writeFileSync(join(directory, ".initialized"), "1");

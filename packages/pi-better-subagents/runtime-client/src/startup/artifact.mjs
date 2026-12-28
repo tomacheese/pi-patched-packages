@@ -1,12 +1,16 @@
-import { readFileSync, readdirSync, lstatSync } from "node:fs";
+import { readFileSync, readdirSync, lstatSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync, gunzipSync } from "node:zlib";
-import { digest, stable, validateBuild, validatePayload, validateStaged } from "../../scripts/private-runtime/format.mjs";
+import { PINNED_NODE_VERSION, digest, nodeDistribution, stable, validateBuild, validateFileTable, validatePayload, validateSourceFiles, validateSourceLock, validateStaged } from "../../scripts/private-runtime/format.mjs";
 export const ownPackageDir = fileURLToPath(new URL("../../", import.meta.url));
 /** Only shipped source and explicitly named runtime resources enter the build. */
 export function createServerArtifact(options) {
-    const root = options.packageDir ?? ownPackageDir;
+    const { source, headers: [header] } = createServerArchiveParts([options.platform], options.packageDir, [options.nodeVersion ?? PINNED_NODE_VERSION], options.nodeIntegrity);
+    const bytes = Buffer.concat([header.bytes, source]);
+    return { build: header.build, bytes, sha256: digest(bytes) };
+}
+export function createServerArchiveParts(platforms, root = ownPackageDir, nodeVersions = [PINNED_NODE_VERSION], nodeIntegrity) {
     for (const path of ["package.json", "scripts", "scripts/private-runtime", "scripts/private-runtime/package-lock.json"]) {
         if (lstatSync(join(root, path)).isSymbolicLink())
             throw new Error(`Artifact: symlink is forbidden: ${path}`);
@@ -40,20 +44,72 @@ export function createServerArtifact(options) {
         add(`scripts/private-runtime/${name}`);
     files.push({ path: "package.json", data: Buffer.from(stable({ name: metadata.name, version: metadata.version, type: "module" })).toString("base64") });
     files.sort((a, b) => a.path.localeCompare(b.path, "en"));
-    const identity = {
-        format: 1, sourceDigest: digest(stable(files)), piSdkVersion: lock.packages[""].dependencies["@earendil-works/pi-coding-agent"],
-        nodeVersion: "24.14.1", platform: options.platform, dependencyLockDigest: digest(stable(lock)), protocolVersion: 1, serverVersion: metadata.version,
+    const canonicalFiles = stable(files);
+    const commonIdentity = {
+        format: 1, sourceDigest: digest(canonicalFiles), piSdkVersion: lock.packages[""].dependencies["@earendil-works/pi-coding-agent"],
+        dependencyLockDigest: digest(stable(lock)), protocolVersion: 1, serverVersion: metadata.version,
+        backgroundResultRecovery: 1,
     };
-    const build = { ...identity, contentId: digest(stable(identity)) };
-    const payload = { format: 1, build, files };
-    validatePayload(payload);
-    const bytes = gzipSync(stable(payload), { level: 9 });
+    let sourceValidated = false;
+    const headers = platforms.flatMap(platform => nodeVersions.map(nodeVersion => {
+        const identity = { ...commonIdentity, platform, nodeVersion, ...(nodeIntegrity ? { nodeIntegrity } : {}) };
+        const build = { ...identity, contentId: digest(stable(identity)) };
+        if (!sourceValidated)
+            validateFileTable(files);
+        validateBuild(build);
+        if (!sourceValidated) {
+            validateSourceFiles(files);
+            validateSourceLock(files, build);
+            sourceValidated = true;
+        }
+        return { build, bytes: gzipMember(`{"build":${stable(build)}`) };
+    }));
+    // Concatenated gzip members decode to the existing format-1 payload.
+    const source = gzipMember(`,"files":${canonicalFiles},"format":1}`);
+    return { source, headers };
+}
+function gzipMember(text) {
+    const bytes = gzipSync(text, { level: 9 });
+    // Normalize the gzip OS field across build hosts.
+    bytes[9] = 3;
+    return bytes;
+}
+export function retargetServerArtifact(artifact, nodeVersion, nodeIntegrity) {
+    const payload = decodeServerArtifact(artifact);
+    const { contentId: _id, nodeIntegrity: _previous, ...original } = payload.build;
+    const identity = { ...original, nodeVersion, ...(nodeIntegrity ? { nodeIntegrity } : {}) };
+    const build = validateBuild({ ...identity, contentId: digest(stable(identity)) });
+    const bytes = Buffer.concat([gzipMember(`{"build":${stable(build)}`), gzipMember(`,"files":${stable(payload.files)},"format":1}`)]);
     return { build, bytes, sha256: digest(bytes) };
+}
+export function serverArchiveVariant(platform, nodeVersion) {
+    return nodeVersion === PINNED_NODE_VERSION ? platform : `${platform}-node-${nodeVersion}`;
+}
+export function readPackagedServerArchive(packageDir, platform, read = readFileSync, nodeVersion = PINNED_NODE_VERSION) {
+    nodeDistribution(platform, nodeVersion);
+    const directory = join(packageDir, "runtime-artifacts");
+    let header;
+    const variant = serverArchiveVariant(platform, nodeVersion);
+    try {
+        header = read(join(directory, `${variant}.build.gz`));
+    }
+    catch (error) {
+        if (nodeVersion !== PINNED_NODE_VERSION || error.code !== "ENOENT")
+            throw error;
+        // Older pinned packages ship a complete archive for each platform.
+        return read(join(directory, `${platform}.gz`));
+    }
+    return Buffer.concat([header, read(join(directory, "source.gz"))]);
+}
+export function decodeServerArchive(bytes) {
+    if (bytes.length > 32 * 1024 * 1024)
+        throw new Error("Artifact: compressed size limit");
+    return validatePayload(JSON.parse(gunzipSync(bytes, { maxOutputLength: 64 * 1024 * 1024 }).toString("utf8")));
 }
 export function decodeServerArtifact(artifact) {
     if (artifact.bytes.length > 32 * 1024 * 1024 || digest(artifact.bytes) !== artifact.sha256)
         throw new Error("Artifact: compressed integrity mismatch or size limit");
-    const payload = validatePayload(JSON.parse(gunzipSync(artifact.bytes, { maxOutputLength: 64 * 1024 * 1024 }).toString("utf8")));
+    const payload = decodeServerArchive(artifact.bytes);
     if (stable(payload.build) !== stable(artifact.build))
         throw new Error("Artifact: build identity mismatch");
     return payload;
@@ -68,9 +124,23 @@ export function readOwnBuild() {
         throw error;
     }
 }
-export function readStagedRuntime(manifestPath) {
-    const runtime = validateStaged(JSON.parse(readFileSync(manifestPath, "utf8")));
+export function readStagedRuntime(manifestPath, readJson = (path) => JSON.parse(readFileSync(path, "utf8"))) {
+    const runtime = validateStaged(readJson(manifestPath));
     if (runtime.manifestPath !== manifestPath || dirname(manifestPath) !== runtime.root)
         throw new Error("Staging: manifest location mismatch");
     return runtime;
+}
+export const ACTIVE_RUNTIME_FILE = "active-runtime.json";
+export function readActiveRuntime(serverDir) {
+    try {
+        const pointer = JSON.parse(readFileSync(join(serverDir, ACTIVE_RUNTIME_FILE), "utf8"));
+        if (pointer.version !== 1 || pointer.serverDir !== realpathSync(serverDir) || !pointer.runtime?.build?.contentId)
+            throw new Error("Invalid active runtime pointer");
+        return pointer.runtime;
+    }
+    catch (error) {
+        if (error.code === "ENOENT")
+            return undefined;
+        throw error;
+    }
 }

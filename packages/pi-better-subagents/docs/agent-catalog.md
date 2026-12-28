@@ -89,9 +89,9 @@ This publication mechanism does not change local source precedence below.
 
 Markdown definition precedence is project, then personal, then bundled. The higher source replaces the whole definition. Omitted agent fields inherit from the effective role, not from the shadowed agent.
 
-Model and effort choices saved through `/agents` live separately in the catalog's `settings.json` (`version: 1`, with a `defaults` map keyed by role/agent id). They override only those fields, without shadowing the Markdown prompt. Branch edits win over saved preferences; trusted project preferences win over user preferences. User preferences do not override project-owned definitions. Existing Markdown overrides stay whole definitions until explicitly archived through **Reset to bundled** in Instructions. See [catalog operations](agent-catalog-operations.md#model-and-effort-edits).
+Model and effort choices saved through `/harness-settings agents` live separately in the catalog's `settings.json` (`version: 1`, with a `defaults` map keyed by role/agent id). They override only those fields, without shadowing the Markdown prompt. Branch edits win over saved preferences; trusted project preferences win over user preferences. User preferences do not override project-owned definitions. Existing Markdown overrides stay whole definitions until explicitly archived through **Reset to bundled** in Instructions. See [catalog operations](agent-catalog-operations.md#model-and-effort-edits).
 
-Skill exposure is a definition value, not a `settings.json` preference. `/agents` edits `defaults.skills` or `overrides.skills` through the normal definition save path: user and trusted project definitions are updated in place, and editing a bundled definition writes a personal whole-definition override with the bundled prompt unchanged. See [skill exposure edits](agent-catalog-operations.md#skill-exposure-edits).
+Skill exposure is a definition value, not a `settings.json` preference. `/harness-settings agents` edits `defaults.skills` or `overrides.skills` through the normal definition save path: user and trusted project definitions are updated in place, and editing a bundled definition writes a personal whole-definition override with the bundled prompt unchanged. See [skill exposure edits](agent-catalog-operations.md#skill-exposure-edits).
 
 | Scope | Path |
 | --- | --- |
@@ -107,23 +107,52 @@ Role references use the same precedence. A missing or unusable role leaves the a
 
 ## Snapshots
 
-`loadCatalog` / `refreshCatalog` read the disk every time and return a new frozen snapshot. `digest` / `revision` is a sha256 of the canonical entries, unused sources, saved preferences and their sources, and snapshot diagnostics. `loadedAt` is not part of the digest. Callers must reuse one snapshot for every job in a batch. Later file edits do not mutate a snapshot already taken. `/agents reload` is an inspection operation owned by the operations unit; it is not required for the next `loadCatalog` to see edits.
+`loadCatalog` / `refreshCatalog` read the disk every time and return a new frozen snapshot. `digest` / `revision` is a sha256 of the canonical entries, unused sources, saved preferences and their sources, and snapshot diagnostics. `loadedAt` is not part of the digest. Callers must reuse one snapshot for every job in a batch. Later file edits do not mutate a snapshot already taken. `/harness-settings agents reload` is an inspection operation owned by the operations unit; it is not required for the next `loadCatalog` to see edits.
 
 File diagnostics for an id live on that catalog entry. `snapshot.diagnostics` carries directory, trust, duplicate, and no-id failures. `resolveSelection`, `listCatalog`, and `inspectCatalog` are the launchability view; `schemaLaunchable` does not yet know whether an agent's role exists.
 
 Model availability, same-tier fallback, and nearest-effort adjustment are not decided here. Saved agent effort overrides are marked `explicit: true` so a later resolver can fail them when unsupported, while role defaults stay non-explicit.
 
+## Set up missing models
+
+Open **Agents → Initialize agent models** in `/harness-settings` or run
+`/harness-settings agents init`. Review the proposed model and effort for each
+role, then confirm once to save them. Cancelling leaves the settings unchanged.
+
+Setup uses the first available configured tier candidate allowed by the
+tier policy and session scope. Otherwise it minimizes the total change in
+reasoning levels across the group, preferring the current model and then its
+provider on ties. Remaining ties use picker order.
+
+The interactive TUI offers this command once per personal agent directory when Pi cannot find a
+bundled model in its available models. If none are available, connect a provider
+with `/login` first. Detection uses the local registry and makes no inference calls.
+
+For manual setup, press F2 in the agent list or run `/harness-settings agents init custom`.
+Choose a model for each affected group (Frontier, Balanced, Efficient and
+Writing), or use the current model for all groups when it is available in the
+session scope. Writing groups the Writer role without changing its tier.
+Review the model and effort for each role before confirming. Skip leaves
+preferences unchanged. You can reopen setup at any time.
+
+Setup skips roles whose models are available, custom definitions, named agents
+and roles with saved or session preferences. It saves the remaining choices
+together in `$PI_CODING_AGENT_DIR/agents/settings.json`. Roles keep inheriting
+their default effort when supported. Otherwise setup saves the nearest supported
+effort, including `off` for models without reasoning. Edit a single role in the
+agent list to change an existing choice.
+
 ## Approved bundled roles
 
 | Role | Stored id | Name | Model | Effort | Tier |
 | --- | --- | --- | --- | --- | --- |
-| `researcher` | `role.researcher` | Researcher | `openai/gpt-6.1-terra` | medium | balanced |
+| `researcher` | `role.researcher` | Researcher | `openai/gpt-6.3-astra` | high | frontier |
 | `explorer` | `role.explorer` | Explorer | `openai/gpt-6-luna` | medium | efficient |
 | `product-manager` | `role.product-manager` | Product Manager | `openai/gpt-6.1-sol` | medium | balanced |
 | `developer` | `role.developer` | Developer | `openai/gpt-6.1-sol` | high | balanced |
-| `reviewer` | `role.reviewer` | Reviewer | `openai/gpt-6-astra` | medium | frontier |
-| `architect` | `role.architect` | Architect | `openai/gpt-6-astra` | high | frontier |
-| `supervisor` | `role.supervisor` | Supervisor | `openai/gpt-6.1-sol` | medium | balanced |
+| `reviewer` | `role.reviewer` | Reviewer | `openai/gpt-6.3-astra` | medium | frontier |
+| `architect` | `role.architect` | Architect | `openai/gpt-6.3-astra` | high | frontier |
+| `supervisor` | `role.supervisor` | Supervisor | `openai/gpt-6.3-astra` | high | frontier |
 | `writer` | `role.writer` | Writer | `openai/gpt-6.1-terra` | medium | unset |
 
 Bundled descriptions are routing boundaries for coordinator mode. Researcher owns
@@ -174,3 +203,16 @@ Limitations, so this schema is not over-claimed:
 - No remote authorization, model policy, or TaskRun behavior is decided by a local fallback.
 - The catalog does not enforce sandbox, tool, MCP, or permission settings and does not add presets.
 - Launch snapshots, navigator labels, and batch admission persist through the existing `spawnSubagentRun` path. Real-Pi instruction proof is recorded in `docs/agent-catalog-acceptance.md`, not by a scripted tool response.
+## Scoped Supervisor tools
+
+Role definitions can set a versioned `toolAllowlist` for Supervisor investigations. Named agents inherit the restriction from their base role. For example:
+
+```yaml
+toolAllowlist:
+  version: 1
+  tools: [supervisor_read_session, supervisor_read_file]
+```
+
+Omitting the field uses the Supervisor defaults. An empty `tools: []` exposes no tools. The Supervisor runtime intersects the selection with its available read providers, the subject's grants, and the active Subagent Sandbox permissions. The accepted launch records the role selection and the actual tools. Each read checks the subject again at dispatch. Supported names are `supervisor_read_session`, `supervisor_read_file`, `supervisor_read_git`, `supervisor_read_ci`, and `supervisor_read_mcp`.
+
+Use `pi-agent-catalog inspect <id>` to inspect a role or its inheriting agent. Unknown names and versions block launch. A definition with this restriction requires a host that can enforce it during a scoped investigation. Existing definitions without the field keep their ordinary launch behavior.

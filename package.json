@@ -5,6 +5,7 @@
   "type": "module",
   "dependencies": {
     "partial-json": "0.1.7",
+    "pi-better-server": "0.21.0",
     "proper-lockfile": "4.1.2",
     "proxy-from-env": "2.1.0",
     "shell-quote": "1.12.0",

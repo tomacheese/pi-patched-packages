@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
+import { windowsProcessStart } from "./runtime/windows-native.mjs";
 export function currentOwnerIdentity(token = randomUUID()) {
     const { boot, start } = processIdentity(process.pid);
     return { pid: process.pid, token, ...(boot ? { boot } : {}), ...(start ? { start } : {}) };
@@ -24,6 +25,8 @@ export function processMatchesStart(pid, start) {
     if (!Number.isSafeInteger(pid) || pid <= 0 || typeof start !== "string")
         return false;
     if (!/^\d+$/.test(start)) {
+        if (process.platform === "win32")
+            return false;
         // Background runner claims use ps lstart on both supported platforms;
         // Subagent Linux records use /proc ticks. Compare in the recorded format.
         try {
@@ -49,6 +52,9 @@ export function inspectDaemonOwner(serverDir, lockName = "daemon-owner") {
             return { status: "ambiguous", reason: "Ownership directory is empty or has multiple entries" };
         const owner = JSON.parse(readFileSync(join(lock, names[0]), "utf8"));
         validateOwner(owner, names[0], lock);
+        if (process.platform === "win32" && alive(owner) && !ownerIdentityVerified(owner)) {
+            return { status: "ambiguous", reason: "Cannot verify the Windows owner creation time" };
+        }
         return { status: alive(owner) ? "live" : "dead", owner };
     }
     catch (error) {
@@ -79,6 +85,8 @@ function validateOwner(previous, name, lock) {
 }
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 function processIdentity(pid) {
+    if (process.platform === "win32")
+        return { start: windowsProcessStart(pid) };
     if (process.platform === "darwin") {
         try {
             const start = execFileSync("/bin/ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" }, timeout: 1000 }).trim();
@@ -121,6 +129,8 @@ function alive(owner) {
 export function claimDaemonOwner(serverDir, lockName = "daemon-owner", stagingDir = serverDir) {
     const token = randomUUID();
     const owner = currentOwnerIdentity(token);
+    if (process.platform === "win32" && !owner.start)
+        throw new Error("Cannot verify Windows daemon creation time");
     const lock = join(serverDir, lockName);
     const candidate = join(stagingDir, `.${lockName}-${token}`);
     const name = `owner-${token}.json`;
@@ -155,7 +165,8 @@ export function claimDaemonOwner(serverDir, lockName = "daemon-owner", stagingDi
                 };
             }
             catch (error) {
-                if (!["EEXIST", "ENOTEMPTY"].includes(error.code ?? ""))
+                const code = error.code;
+                if (code !== "EEXIST" && code !== "ENOTEMPTY" && !(process.platform === "win32" && code === "EPERM"))
                     throw error;
             }
             let names;

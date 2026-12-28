@@ -336,6 +336,7 @@ export function subagentListTool(Type: TypeModule, baseSession: SubagentToolSess
         promptSnippet: "List background subagent runs and their status",
         parameters: Type.Object({
             all: Type.Optional(Type.Boolean({ description: "If true, list every run on this machine. Default false = current folder and its descendants, regardless of foreground session." })),
+            source: Type.Optional(Type.String({ description: "List managed or direct runs. In auto mode the default is the backend of the last launch. Use the same source when continuing a page." })),
             limit: Type.Optional(Type.Number({ description: `Maximum rows to display (default ${SUBAGENT_LIST_DEFAULT_LIMIT}, max ${SUBAGENT_LIST_MAX_LIMIT}; larger values are clamped).` })),
             status: Type.Optional(Type.Array(Type.String(), { description: `Effective statuses to include: ${SUBAGENT_LIST_STATUSES.join(", ")}.` })),
             cursor: Type.Optional(Type.String({ description: "Caller-owned page or status cursor from a previous list response." })),
@@ -362,22 +363,30 @@ export function subagentListTool(Type: TypeModule, baseSession: SubagentToolSess
                 const status = `work-status:${revision}`;
                 if (statusCursor === revision && snapshot.status === "ready") return text(`Subagents unchanged. statusCursor=${status}`);
                 const budget = budgetFor("list", p.maxBytes);
-                const header = [...options.warnings, `Subagents: ${snapshot.totalMatching} matching${snapshot.status === "ready" ? "" : `; ${snapshot.status}: ${snapshot.reason ?? "source verification pending"}`}.`].join("\n");
+                const bounded = snapshot.totalMatching === undefined;
+                const summary = bounded
+                    ? (snapshot.rows.length || snapshot.nextCursor ? "Subagents in this branch, newest first." : "No subagent runs match filters.")
+                    : `Subagents: ${snapshot.totalMatching} matching${snapshot.status === "ready" ? "" : `; ${snapshot.status}: ${snapshot.reason ?? "source verification pending"}`}.`;
+                const header = [...options.warnings, summary].join("\n");
                 const lines = [header];
                 let last: any;
                 for (const row of options.limit === 0 ? [] : snapshot.rows) {
                     const incident = incidents.get(row.meta.id)!;
-                    const line = formatSubagentListRow(row.meta, { assignment: row.assignment, status: row.assignment.state,
+                    const line = formatSubagentListRow(row.meta, { assignment: row.assignment, status: row.status ?? row.assignment.state,
                         processStatus: row.assignment.processStatus, now, compact: true,
-                        health: row.health ? observeRunHealth({ ...row.health, status: row.assignment.processStatus === "exited" ? row.meta.status : row.assignment.processStatus, now, startedAt: row.meta.startedAt }) : undefined,
+                        health: bounded ? observeMetaHealth(row.meta, now) : row.health
+                            ? observeRunHealth({ ...row.health, status: row.assignment.processStatus === "exited" ? row.meta.status : row.assignment.processStatus, now, startedAt: row.meta.startedAt })
+                            : undefined,
                         failure: formatIncidentLabel(incident.count, incident.actionRequired) });
                     const footer = `\nnextCursor=${row.cursor}\nstatusCursor=${status}`;
                     if (Buffer.byteLength([...lines, line].join("\n") + footer) > budget) break;
                     lines.push(line); last = row;
                 }
                 if (!last && snapshot.rows.length && options.limit > 0) throw new Error("The list row and cursor cannot fit max_bytes; retry with a larger budget.");
-                if (last && (snapshot.nextCursor || last !== snapshot.rows.at(-1))) lines.push(`nextCursor=${last.cursor}`);
+                const nextCursor = last && last !== snapshot.rows.at(-1) ? last.cursor : snapshot.nextCursor;
+                if (nextCursor && options.limit > 0) lines.push(`nextCursor=${nextCursor}`);
                 lines.push(`statusCursor=${status}`);
+                if (bounded) return text(lines.join("\n"));
                 return { ...text(lines.join("\n")), details: { snapshot: { ...snapshot, rows: snapshot.rows.slice(0, last ? snapshot.rows.indexOf(last) + 1 : 0) } } };
             }
             const index = listRunRecords();

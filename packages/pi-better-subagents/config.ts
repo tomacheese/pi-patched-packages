@@ -21,8 +21,12 @@ import { isDelegationMode, type DelegationMode } from "./delegation.ts";
 import { normalizeSkillExposure } from "./skills.ts";
 import { validatedTimingMinutes, type TimingSettings } from "./timing.ts";
 import { harnessSettingsPath, readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.ts";
+import { readRuntimeModes, writeRuntimeMode } from "./shared-runtime-mode-settings.ts";
+import { legacySubagentsModePath, resolveRuntimeMode, type ExecutionMode, type ExecutionOverride, type ResolvedRuntimeMode } from "./shared-runtime-mode.ts";
+export { EXECUTION_MODES, isExecutionMode, type ExecutionMode } from "./shared-runtime-mode.ts";
 
 export interface SubagentConfig extends TimingSettings {
+    executionMode?: ExecutionOverride;
     /** Foreground delegation policy; /subagents mode overrides this for the current session. */
     delegationMode?: DelegationMode | null;
     gitWorkspace?: "clone" | "worktree";
@@ -103,6 +107,7 @@ export const SAFE_CLEAN_TOOLS = "read, bash";
 
 let cached: SubagentConfig | undefined;
 let cachedIdentity: string | undefined;
+let cachedMode: { identity: string; mode: ResolvedRuntimeMode } | undefined;
 let configOverrideForTests = false;
 let configPathForTests: string | undefined;
 let bundledConfigPathForTests: string | undefined;
@@ -111,6 +116,7 @@ let bundledConfigPathForTests: string | undefined;
 export function setConfigForTests(next: SubagentConfig | undefined): void {
     cached = next;
     cachedIdentity = undefined;
+    cachedMode = undefined;
     configOverrideForTests = next !== undefined;
 }
 
@@ -140,7 +146,7 @@ function parseConfig(parsed: unknown): SubagentConfig {
 
 function savedConfig(): SubagentConfig {
     const user = readHarnessSetting("subagents", configSeams(), configPathForTests ? undefined : {
-        path: join(piAgentDir(), "extensions", "pi-better-subagents-config.json"), parse: parseConfig,
+        path: legacySubagentsModePath(piAgentDir()), parse: parseConfig,
     });
     return user === undefined ? {} : parseConfig(user);
 }
@@ -160,8 +166,8 @@ function bundledConfig(): SubagentConfig {
 }
 
 function configIdentity(): string {
-    const paths = [configPath(), bundledConfigPath(),
-        configPathForTests ? undefined : join(piAgentDir(), "extensions", "pi-better-subagents-config.json")];
+    const settingsPath = configPath();
+    const paths = [settingsPath, bundledConfigPath(), legacySubagentsModePath(dirname(settingsPath))];
     return JSON.stringify(paths.map(path => {
         if (!path) return null;
         try {
@@ -191,6 +197,26 @@ export function loadConfig(): SubagentConfig {
 export function writeDelegationMode(mode: DelegationMode, path = configPath()): void {
     if (!isDelegationMode(mode)) throw new Error(`Invalid delegation mode: ${String(mode)}`);
     writeConfigSettings({ delegationMode: mode }, path);
+}
+
+export function executionMode(): ExecutionMode {
+    return subagentRuntimeMode().effectiveMode;
+}
+
+export function subagentRuntimeMode(): ResolvedRuntimeMode {
+    if (configOverrideForTests) return resolveRuntimeMode(undefined, cached?.executionMode);
+    const identity = configIdentity();
+    if (cachedMode?.identity === identity) return cachedMode.mode;
+    let mode: ResolvedRuntimeMode;
+    try { mode = readRuntimeModes(configSeams()).subagents; }
+    catch { mode = resolveRuntimeMode(undefined, undefined); }
+    cachedMode = { identity, mode };
+    return mode;
+}
+
+export function writeExecutionMode(mode: ExecutionOverride): void {
+    writeRuntimeMode("subagents", mode, configSeams());
+    setConfigForTests(undefined);
 }
 
 /** Save human-facing defaults together, preserving unrelated configuration. */
