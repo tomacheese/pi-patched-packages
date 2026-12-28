@@ -2,6 +2,8 @@ allowBuilds:
   esbuild: true
   '@parcel/watcher': true
   unrs-resolver: true
+  # pi-better-server (a pi-better-subagents dependency) only warms up a local daemon on install.
+  pi-better-server: false
   # Install scripts of the pi CLI dependencies are not needed for the smoke test.
   '@google/genai': false
   protobufjs: false
