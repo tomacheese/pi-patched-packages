@@ -15,8 +15,9 @@ async function write(file: string, content: string): Promise<void> {
   await fs.writeFile(file, content)
 }
 
-/** Builds a unified diff that replaces `from` with `to` in `file`. */
-function lineReplacePatch(file: string, from: string, to: string): string {
+/** Builds a unified diff that replaces `from` with `to` in `src/index.ts`. */
+function lineReplacePatch(from: string, to: string): string {
+  const file = 'src/index.ts'
   return [
     `diff --git a/${file} b/${file}`,
     '--- a/' + file,
@@ -109,11 +110,11 @@ describe('buildDist', () => {
     const dir = path.join(fixture.root, 'patches', 'pkg-a')
     await write(
       path.join(dir, '0010-third.patch'),
-      lineReplacePatch('src/index.ts', 'second', 'third')
+      lineReplacePatch('second', 'third')
     )
     await write(
       path.join(dir, '0002-second.patch'),
-      lineReplacePatch('src/index.ts', 'pkg-a-line', 'second')
+      lineReplacePatch('pkg-a-line', 'second')
     )
     await run()
     const built = await fs.readFile(
@@ -126,12 +127,11 @@ describe('buildDist', () => {
   it('fails with package, patch and version when a patch does not apply', async () => {
     await write(
       path.join(fixture.root, 'patches', 'pkg-b', '0001-broken.patch'),
-      lineReplacePatch('src/index.ts', 'not-present', 'x')
+      lineReplacePatch('not-present', 'x')
     )
-    const error = await run().then(
-      () => undefined,
-      (error_: unknown) => error_
-    )
+    const error = await run()
+      .then(() => undefined)
+      .catch((error_: unknown) => error_)
     expect(error).toBeInstanceOf(BuildError)
     const message = (error as BuildError).message
     expect(message).toContain('pkg-b')
@@ -143,7 +143,7 @@ describe('buildDist', () => {
     execFileSync('git', ['init', '-q'], { cwd: fixture.root })
     await write(
       path.join(fixture.root, 'patches', 'pkg-a', '0001-x.patch'),
-      lineReplacePatch('src/index.ts', 'pkg-a-line', 'patched')
+      lineReplacePatch('pkg-a-line', 'patched')
     )
     await run()
     const built = await fs.readFile(
@@ -191,7 +191,7 @@ describe('buildDist', () => {
   it('is deterministic and keeps release data out of PATCHES.md', async () => {
     await write(
       path.join(fixture.root, 'patches', 'pkg-a', '0001-x.patch'),
-      lineReplacePatch('src/index.ts', 'pkg-a-line', 'patched')
+      lineReplacePatch('pkg-a-line', 'patched')
     )
     /** Reads every file under a directory into a path to content map. */
     const readTree = async (dir: string): Promise<Record<string, string>> => {
@@ -240,7 +240,7 @@ describe('buildDist', () => {
   it('records the touched files with built hashes that parsePatchEffects can read back', async () => {
     await write(
       path.join(fixture.root, 'patches', 'pkg-a', '0001-x.patch'),
-      lineReplacePatch('src/index.ts', 'pkg-a-line', 'patched')
+      lineReplacePatch('pkg-a-line', 'patched')
     )
     const built = await run()
     const md = renderPatchesMd(built)
